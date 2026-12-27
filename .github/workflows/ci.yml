@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run unit and API integration tests
+        run: python -m unittest discover -s tests -v
+      - name: Run end-to-end multi-agent demo
+        run: PYTHONPATH=. python scripts/demo.py
+
+  dotnet-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build .NET 8 Client SDK
+        run: dotnet build dotnet-client/EnsisAgentClient/EnsisAgentClient.csproj --configuration Release
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate container image build
+        run: docker build -t ensis-agentic-platform:ci .

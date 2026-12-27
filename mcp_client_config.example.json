@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "ensis-enterprise-mcp": {
+      "command": "python3",
+      "args": ["-m", "src.mcp_server.server"],
+      "cwd": "/path/to/ensis-agentic-platform",
+      "env": {
+        "DATA_DIR": "/path/to/ensis-agentic-platform/data",
+        "DB_PATH": "/path/to/ensis-agentic-platform/data/platform.db"
+      }
+    }
+  }
+}

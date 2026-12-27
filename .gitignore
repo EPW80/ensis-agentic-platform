@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.coverage
+
+# Environment & local runtime data
+.env
+.env.local
+data/*.db
+data/*.db-shm
+data/*.db-wal
+
+# .NET
+dotnet-client/**/bin/
+dotnet-client/**/obj/
+
+# Editors & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
