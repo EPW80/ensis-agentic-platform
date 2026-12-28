@@ -68,7 +68,7 @@ make run
 # Swagger API: http://localhost:8000/docs
 ```
 
-Remediation is opt-in: `auto_remediate` defaults to `false` on `/api/v1/agent/run`. The console's incident presets and the Azure Functions webhook turn it on explicitly. If `API_KEY` is set, enter it in the console's API Key field.
+Remediation is opt-in: `auto_remediate` defaults to `false` on `/api/v1/agent/run`. The console's incident presets and the Azure Functions webhook turn it on explicitly. If `API_KEY` is set, enter it in the console's API Key field. When `APP_ENV=development`, `POST /api/v1/dev/reset-services` restores the simulated incidents. Documents added through `/api/v1/rag/ingest` are stored in the SQLite database at `DB_PATH`.
 
 ### 3. Run the Standalone MCP Server (stdio)
 ```bash

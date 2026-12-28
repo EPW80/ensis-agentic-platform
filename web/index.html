@@ -198,6 +198,7 @@
           <button type="button" data-preset="sre">2. SRE Auto-Remediation</button>
           <button type="button" data-preset="openai">3. Azure OpenAI 429</button>
           <button type="button" data-preset="guardrail">4. Prompt Injection Block</button>
+          <button type="button" id="resetButton" hidden>Reset Services</button>
         </div>
         <textarea id="queryInput" placeholder="Ask a policy/architecture question or report an Azure PaaS incident…"></textarea>
         <div class="controls">
@@ -212,6 +213,30 @@
         <ul class="step-list" id="traceList"></ul>
         <ul class="step-list" id="actionsList"></ul>
         <pre id="answerBox">Select a preset or enter a query and click Execute Workflow.</pre>
+      </section>
+
+      <section class="card">
+        <h2>Knowledge Base</h2>
+        <form class="row" id="searchForm">
+          <input type="text" id="searchInput" placeholder="Search the knowledge base…" aria-label="Search the knowledge base" />
+          <button type="submit">Search</button>
+        </form>
+        <div class="error-text" id="searchError" role="alert" hidden></div>
+        <ul class="step-list scroll" id="searchResults"></ul>
+
+        <form id="ingestForm">
+          <span class="muted field-label">Add or replace a document</span>
+          <div class="row">
+            <input type="text" id="docIdInput" placeholder="doc-id" aria-label="Document ID" />
+            <input type="text" id="docTitleInput" placeholder="Title" aria-label="Document title" />
+          </div>
+          <textarea id="docContentInput" placeholder="Document content (Markdown supported)…" aria-label="Document content"></textarea>
+          <div class="controls">
+            <span class="muted" id="ingestStatus" aria-live="polite"></span>
+            <button type="submit" id="ingestButton">Add Document</button>
+          </div>
+          <div class="error-text" id="ingestError" role="alert" hidden></div>
+        </form>
       </section>
     </div>
 
@@ -421,6 +446,7 @@
       try {
         const health = await api("/health");
         $("healthBadge").textContent = `${health.status.toUpperCase()} · ${health.llm_provider}`;
+        $("resetButton").hidden = !health.dev_tools;
       } catch (err) {
         $("healthBadge").textContent = "API Error";
         showError("authError", err.message);
@@ -448,6 +474,46 @@
       }
     }
 
+    async function searchKb(event) {
+      event.preventDefault();
+      showError("searchError", "");
+      const results = $("searchResults");
+      results.replaceChildren();
+      try {
+        const data = await api("/api/v1/rag/query", {
+          method: "POST", body: { query: $("searchInput").value.trim(), top_k: 3 }
+        });
+        if (!data.hits.length) results.append(el("li", "No matching documents.", "muted"));
+        for (const hit of data.hits) results.append(listItem(`${hit.citation} ${hit.title}`, hit.content));
+      } catch (err) {
+        showError("searchError", err.message);
+      }
+    }
+
+    async function ingestDoc(event) {
+      event.preventDefault();
+      showError("ingestError", "");
+      $("ingestStatus").textContent = "";
+      const button = $("ingestButton");
+      button.disabled = true;
+      try {
+        const data = await api("/api/v1/rag/ingest", {
+          method: "POST",
+          body: {
+            doc_id: $("docIdInput").value.trim(),
+            title: $("docTitleInput").value.trim(),
+            content: $("docContentInput").value
+          }
+        });
+        $("ingestForm").reset();
+        $("ingestStatus").textContent = `Indexed ${data.doc_id} (${data.chunks_created} chunks).`;
+      } catch (err) {
+        showError("ingestError", err.message);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
     $("apiKeyInput").value = sessionStorage.getItem(KEY_STORAGE) || "";
     $("authForm").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -461,6 +527,18 @@
     $("runButton").addEventListener("click", runAgent);
     $("refreshButton").addEventListener("click", refreshSidebars);
     $("ticketFilter").addEventListener("change", refreshSidebars);
+    $("searchForm").addEventListener("submit", searchKb);
+    $("ingestForm").addEventListener("submit", ingestDoc);
+    $("resetButton").addEventListener("click", async () => {
+      try {
+        const data = await api("/api/v1/dev/reset-services", { method: "POST" });
+        clearResult();
+        $("answerBox").textContent = "Services reset:\n" +
+          Object.entries(data.services).map(([name, status]) => `- ${name}: ${status}`).join("\n");
+      } catch (err) {
+        showResultError(err.message);
+      }
+    });
 
     setPreset("rag");
     refreshSidebars();
