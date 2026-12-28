@@ -42,6 +42,7 @@ OPS_PATTERN = re.compile(
     r"degraded|throttl\w*|ticket|503|429|high\s+latency|cpu\s+spike|"
     r"queue\s+(?:backlog|depth|buildup))\b"
 )
+CITATION_PATTERN = re.compile(r"\[[A-Za-z0-9._-]+#\d+\]")
 KNOWLEDGE_PATTERN = re.compile(r"\b(?:polic(?:y|ies)|architecture|slas?|runbooks?)\b")
 INFORMATIONAL_PATTERN = re.compile(
     r"^\s*(?:please\s+)?(?:what\s+(?:is|are|was|were|does|do|should|would)|what's|"
@@ -321,7 +322,7 @@ class MultiAgentOrchestrator:
         # --- Stage 4: Reviewer / Critic Agent (Grounded Synthesis) ---
         t5 = time.perf_counter()
         evidence_blocks = [
-            f"- {h['citation']} ({h['title']}): {h['content'][:260].replace(chr(10), ' ')}"
+            f"- {h['citation']} ({h['title']}): {h['content'].replace(chr(10), ' ')}"
             for h in hits
         ]
         ops_summary = []
@@ -368,7 +369,16 @@ class MultiAgentOrchestrator:
             ),
             user_prompt=synthesis_prompt,
         )
+        if llm_resp.fallback_reason:
+            warnings.append(llm_resp.fallback_reason)
         answer = llm_resp.content
+        known = set(citations)
+        for h in hits:
+            known.update(CITATION_PATTERN.findall(h["content"]))
+        known.update(CITATION_PATTERN.findall(sanitized_query))
+        ungrounded = sorted(set(CITATION_PATTERN.findall(answer)) - known)
+        if ungrounded:
+            warnings.append(f"Answer cites chunks that were not retrieved: {', '.join(ungrounded)}")
         missing_failures = [f"Tool Failed: {f}" for f in failures if f not in answer]
         if missing_failures:
             answer = "\n".join([answer, *missing_failures])
@@ -381,6 +391,7 @@ class MultiAgentOrchestrator:
                     "provider": llm_resp.provider,
                     "model": llm_resp.model,
                     "grounded_citations": len(citations),
+                    "ungrounded_citations": ungrounded,
                     "tokens": {
                         "prompt": llm_resp.prompt_tokens,
                         "completion": llm_resp.completion_tokens,

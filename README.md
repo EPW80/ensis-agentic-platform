@@ -14,7 +14,7 @@ Cloud-native **Multi-Agent Orchestration & Enterprise SRE Platform** built with 
 +-----------------------------------------------------------------------+
 |  FastAPI Microservice (Azure App Service / Docker)                    |
 |  - /api/v1/agent/run   - /api/v1/rag/{ingest,query}                   |
-|  - /api/v1/mcp/tools   - /api/v1/tickets   - /api/v1/metrics          |
+|  - /api/v1/mcp/tools   - /api/v1/tickets[/{id}]   - /api/v1/metrics   |
 |  - /health, /ready     - Structured JSON Logs + Latency Telemetry     |
 +---------------------------------------+-------------------------------+
                                         |
@@ -47,7 +47,7 @@ Cloud-native **Multi-Agent Orchestration & Enterprise SRE Platform** built with 
 | **Model Context Protocol (MCP)** | `src/mcp_server/server.py` (official `mcp` v2 `MCPServer`, 5 tools + 1 resource, stdio-capable) & `src/agents/mcp_bridge.py` |
 | **Multi-Agent Orchestration** | `src/agents/orchestrator.py` (Triage, Research, Operations/SRE, and Reviewer agents with full execution trace) |
 | **RAG & Grounded Citations** | `src/rag/engine.py` (markdown chunking, hybrid BM25 + dense vector cosine similarity with RRF, `[doc#chunk]` citations) |
-| **Azure OpenAI + Local Dev** | `src/llm/provider.py` (`AsyncAzureOpenAI` with exponential backoff retries; automatic deterministic local fallback when credentials are unset) |
+| **Azure OpenAI + Local Dev** | `src/llm/provider.py` (`AsyncAzureOpenAI` with exponential backoff on timeouts, 429s, and 5xx errors; automatic deterministic local fallback when credentials are unset or calls fail) |
 | **Scalable REST Microservice** | `src/api/app.py` (FastAPI, Pydantic v2, API key auth, health/readiness probes, request ID & latency headers) |
 | **Azure PaaS Deployment** | `azure/infra/main.bicep` (Azure OpenAI, App Service P1v3, Functions, Key Vault, App Insights) & `azure/functions/function_app.py` |
 | **.NET (C#) Integration** | `dotnet-client/EnsisAgentClient/` (.NET 8 typed `HttpClient` SDK and console runner) |
@@ -68,7 +68,7 @@ make run
 # Swagger API: http://localhost:8000/docs
 ```
 
-Remediation is opt-in: `auto_remediate` defaults to `false` on `/api/v1/agent/run`. The console's incident presets and the Azure Functions webhook turn it on explicitly.
+Remediation is opt-in: `auto_remediate` defaults to `false` on `/api/v1/agent/run`. The console's incident presets and the Azure Functions webhook turn it on explicitly. If `API_KEY` is set, enter it in the console's API Key field. When `APP_ENV=development`, `POST /api/v1/dev/reset-services` restores the simulated incidents. Documents added through `/api/v1/rag/ingest` are stored in the SQLite database at `DB_PATH`.
 
 ### 3. Run the Standalone MCP Server (stdio)
 ```bash
@@ -94,4 +94,4 @@ cd dotnet-client/EnsisAgentClient
 AGENT_API_BASE_URL=http://localhost:8000 dotnet run
 ```
 
-With no arguments, the runner executes a sample incident with remediation enabled. Pass a query as arguments to run it with remediation off.
+Set `API_KEY` if the server requires one. With no arguments, the runner executes a sample incident with remediation enabled. Pass a query as arguments to run it with remediation off.
