@@ -9,6 +9,7 @@ Coordinates four specialized agents over a shared MCP tool plane:
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 import uuid
@@ -21,6 +22,37 @@ from src.observability.telemetry import get_logger, metrics
 from src.security.guardrails import evaluate_input
 
 logger = get_logger("ensis.orchestrator")
+
+SERVICE_ALIASES: dict[str, re.Pattern[str]] = {
+    "app-service-api": re.compile(r"\bapp[\s_-]?services?(?:[\s_-]api)?\b"),
+    "azure-openai": re.compile(r"\b(?:azure[\s_-]?)?open[\s_-]?ai\b"),
+    "azure-functions-indexer": re.compile(
+        r"\b(?:azure[\s_-]?functions?(?:[\s_-]indexer)?|function[\s_-]app|functions?[\s_-]indexer|indexer)\b"
+    ),
+}
+
+SERVICE_SYMPTOMS: dict[str, re.Pattern[str]] = {
+    "azure-openai": re.compile(r"\b(?:429|throttl\w*|tpm)\b"),
+    "azure-functions-indexer": re.compile(r"\bqueue\s+(?:backlog|depth|buildup)\b"),
+    "app-service-api": re.compile(r"\b(?:503|high\s+latency|cpu\s+(?:spike|usage|is\s+high))\b"),
+}
+
+OPS_PATTERN = re.compile(
+    r"\b(remediate|fix|scale\s+out|restart|check\s+health|incident|outage|"
+    r"degraded|throttl\w*|ticket|503|429|high\s+latency|cpu\s+spike|"
+    r"queue\s+(?:backlog|depth|buildup))\b"
+)
+CITATION_PATTERN = re.compile(r"\[[A-Za-z0-9._-]+#\d+\]")
+KNOWLEDGE_PATTERN = re.compile(r"\b(?:polic(?:y|ies)|architecture|slas?|runbooks?)\b")
+INFORMATIONAL_PATTERN = re.compile(
+    r"^\s*(?:please\s+)?(?:what\s+(?:is|are|was|were|does|do|should|would)|what's|"
+    r"how\s+(?:do|does|can|should|would|to)|why\s+(?:do|does|would)|when\s+should|"
+    r"explain|describe|define|tell\s+me\s+about)\b"
+    r"|\bwhat\s+does\b.*\bmean\b"
+)
+ACTION_COMMAND_PATTERN = re.compile(
+    r"(?:^|[.;,!?]\s*|\b(?:please|and|then|now)\s+)(?:remediate|fix|scale\s+out|restart|check\s+health)\b"
+)
 
 
 @dataclass
@@ -75,29 +107,31 @@ class MultiAgentOrchestrator:
     def __init__(self, mcp_bridge: MCPToolBridge, llm: LLMProvider) -> None:
         self.mcp = mcp_bridge
         self.llm = llm
+        self._service_locks: dict[str, asyncio.Lock] = {}
+
+    @staticmethod
+    def _find_service(q: str) -> str | None:
+        named = [(m.start(), name) for name, pat in SERVICE_ALIASES.items() if (m := pat.search(q))]
+        if named:
+            return min(named)[1]
+        for name, pat in SERVICE_SYMPTOMS.items():
+            if pat.search(q):
+                return name
+        return None
 
     def _classify_intent(self, query: str) -> tuple[str, str | None]:
         q = query.lower()
-        service: str | None = None
-        if "app-service" in q or "app service" in q or "503" in q or "high latency" in q or "cpu" in q:
-            service = "app-service-api"
-        elif "openai" in q or "429" in q or "throttl" in q or "tpm" in q:
-            service = "azure-openai"
-        elif "function" in q or "indexer" in q or "queue" in q:
-            service = "azure-functions-indexer"
-
-        ops_pattern = re.compile(
-            r"\b(remediate|fix|scale\s+out|restart|check\s+health|incident|outage|"
-            r"degraded|throttl\w*|ticket|503|429|high\s+latency|cpu\s+spike)\b"
-        )
-        is_ops = bool(ops_pattern.search(q))
-        if is_ops and ("policy" in q or "architecture" in q or "sla" in q or "runbook" in q):
-            return "hybrid_ops_and_knowledge", service or "app-service-api"
+        service = self._find_service(q)
+        is_ops = bool(OPS_PATTERN.search(q))
+        if is_ops and INFORMATIONAL_PATTERN.search(q) and not ACTION_COMMAND_PATTERN.search(q):
+            is_ops = False
+        if is_ops and KNOWLEDGE_PATTERN.search(q):
+            return "hybrid_ops_and_knowledge", service
         if is_ops:
-            return "sre_operations", service or "app-service-api"
+            return "sre_operations", service
         return "knowledge_rag", service
 
-    async def run(self, user_query: str, auto_remediate: bool = True) -> OrchestrationResult:
+    async def run(self, user_query: str, auto_remediate: bool = False) -> OrchestrationResult:
         run_id = f"run-{uuid.uuid4().hex[:10]}"
         started_all = time.perf_counter()
         trace: list[AgentStep] = []
@@ -154,100 +188,149 @@ class MultiAgentOrchestrator:
             )
         )
 
-        # --- Stage 2: Research Agent (MCP -> Hybrid RAG) ---
-        t1 = time.perf_counter()
-        rag_call = await self.mcp.invoke(
-            "search_knowledge_base",
-            {"query": sanitized_query, "top_k": 3},
-        )
-        hits = rag_call["output"].get("hits", [])
-        citations = [h["citation"] for h in hits]
-        trace.append(
-            AgentStep(
-                agent="ResearchAgent",
-                action="mcp:search_knowledge_base",
-                latency_ms=(time.perf_counter() - t1) * 1000,
-                details={"hit_count": len(hits), "citations": citations},
+        failures: list[str] = []
+
+        async def call_tool(agent: str, tool: str, args: dict[str, Any]) -> tuple[dict[str, Any] | None, float]:
+            t = time.perf_counter()
+            try:
+                call = await self.mcp.invoke(tool, args)
+                output = call.get("output")
+                if call.get("is_error") or not isinstance(output, dict):
+                    detail = output.get("raw", "tool error") if isinstance(output, dict) else "invalid output"
+                    raise RuntimeError(detail)
+                return output, (time.perf_counter() - t) * 1000
+            except Exception as exc:
+                elapsed = (time.perf_counter() - t) * 1000
+                record_failure(agent, tool, str(exc), elapsed)
+                return None, elapsed
+
+        def record_failure(agent: str, tool: str, error: str, elapsed: float) -> None:
+            failures.append(f"{tool}: {error}")
+            trace.append(
+                AgentStep(
+                    agent=agent,
+                    action=f"mcp:{tool}:failed",
+                    latency_ms=elapsed,
+                    details={"error": error},
+                )
             )
+
+        # --- Stage 2: Research Agent (MCP -> Hybrid RAG) ---
+        rag_out, rag_ms = await call_tool(
+            "ResearchAgent", "search_knowledge_base", {"query": sanitized_query, "top_k": 3}
         )
+        hits = rag_out.get("hits", []) if rag_out else []
+        citations = [h["citation"] for h in hits]
+        if rag_out is not None:
+            trace.append(
+                AgentStep(
+                    agent="ResearchAgent",
+                    action="mcp:search_knowledge_base",
+                    latency_ms=rag_ms,
+                    details={"hit_count": len(hits), "citations": citations},
+                )
+            )
 
         # --- Stage 3: Operations / SRE Agent (Conditional MCP tools) ---
         health_snapshot: dict[str, Any] | None = None
         if intent in {"sre_operations", "hybrid_ops_and_knowledge"} and target_service:
-            t2 = time.perf_counter()
-            health_call = await self.mcp.invoke(
-                "check_service_health",
-                {"service_name": target_service},
-            )
-            health_snapshot = health_call["output"]
-            trace.append(
-                AgentStep(
-                    agent="OperationsAgent",
-                    action="mcp:check_service_health",
-                    latency_ms=(time.perf_counter() - t2) * 1000,
-                    details={"service": target_service, "status": health_snapshot.get("status")},
+            lock = self._service_locks.setdefault(target_service, asyncio.Lock())
+            async with lock:
+                health_out, health_ms = await call_tool(
+                    "OperationsAgent", "check_service_health", {"service_name": target_service}
                 )
-            )
-
-            status = health_snapshot.get("status", "healthy")
-            if auto_remediate and status in {"degraded", "throttled"}:
-                remediation_action = (
-                    "scale_out"
-                    if target_service == "app-service-api"
-                    else "enable_circuit_breaker"
-                    if target_service == "azure-openai"
-                    else "restart_instance"
-                )
-                t3 = time.perf_counter()
-                rem_call = await self.mcp.invoke(
-                    "run_remediation_playbook",
-                    {"service_name": target_service, "action": remediation_action},
-                )
-                actions_taken.append(rem_call["output"])
-                trace.append(
-                    AgentStep(
-                        agent="OperationsAgent",
-                        action="mcp:run_remediation_playbook",
-                        latency_ms=(time.perf_counter() - t3) * 1000,
-                        details={
-                            "service": target_service,
-                            "remediation": remediation_action,
-                            "executed": rem_call["output"].get("executed"),
-                        },
+                if health_out is not None and not health_out.get("found", True):
+                    record_failure(
+                        "OperationsAgent", "check_service_health", f"Unknown service '{target_service}'", health_ms
                     )
-                )
-
-                t4 = time.perf_counter()
-                severity = "P1" if target_service == "azure-openai" else "P2"
-                ticket_call = await self.mcp.invoke(
-                    "create_support_ticket",
-                    {
-                        "title": f"Auto-remediated {status} state on {target_service}",
-                        "severity": severity,
-                        "summary": (
-                            f"Triggered by query: {sanitized_query}. "
-                            f"Executed '{remediation_action}' per runbook."
-                        ),
-                        "owner": "ai-platform-sre",
-                    },
-                )
-                actions_taken.append({"ticket": ticket_call["output"]})
-                trace.append(
-                    AgentStep(
-                        agent="OperationsAgent",
-                        action="mcp:create_support_ticket",
-                        latency_ms=(time.perf_counter() - t4) * 1000,
-                        details={"ticket_id": ticket_call["output"].get("ticket_id")},
+                elif health_out is not None:
+                    health_snapshot = health_out
+                    trace.append(
+                        AgentStep(
+                            agent="OperationsAgent",
+                            action="mcp:check_service_health",
+                            latency_ms=health_ms,
+                            details={"service": target_service, "status": health_out.get("status")},
+                        )
                     )
-                )
+
+                status = health_snapshot.get("status") if health_snapshot else None
+                if auto_remediate and status in {"degraded", "throttled"}:
+                    remediation_action = (
+                        "scale_out"
+                        if target_service == "app-service-api"
+                        else "enable_circuit_breaker"
+                        if target_service == "azure-openai"
+                        else "restart_instance"
+                    )
+                    rem_out, rem_ms = await call_tool(
+                        "OperationsAgent",
+                        "run_remediation_playbook",
+                        {"service_name": target_service, "action": remediation_action},
+                    )
+                    if rem_out is not None and not rem_out.get("executed"):
+                        record_failure(
+                            "OperationsAgent",
+                            "run_remediation_playbook",
+                            rem_out.get("error", "remediation was not executed"),
+                            rem_ms,
+                        )
+                    elif rem_out is not None:
+                        actions_taken.append(rem_out)
+                        trace.append(
+                            AgentStep(
+                                agent="OperationsAgent",
+                                action="mcp:run_remediation_playbook",
+                                latency_ms=rem_ms,
+                                details={
+                                    "service": target_service,
+                                    "remediation": remediation_action,
+                                    "executed": True,
+                                },
+                            )
+                        )
+
+                        severity = "P1" if target_service == "azure-openai" else "P2"
+                        ticket_out, ticket_ms = await call_tool(
+                            "OperationsAgent",
+                            "create_support_ticket",
+                            {
+                                "title": f"Auto-remediated {status} state on {target_service}",
+                                "severity": severity,
+                                "summary": (
+                                    f"Triggered by query: {sanitized_query}. "
+                                    f"Executed '{remediation_action}' per runbook."
+                                ),
+                                "owner": "ai-platform-sre",
+                            },
+                        )
+                        if ticket_out is not None and not ticket_out.get("ticket_id"):
+                            record_failure(
+                                "OperationsAgent", "create_support_ticket", "no ticket_id returned", ticket_ms
+                            )
+                        elif ticket_out is not None:
+                            actions_taken.append({"ticket": ticket_out})
+                            trace.append(
+                                AgentStep(
+                                    agent="OperationsAgent",
+                                    action="mcp:create_support_ticket",
+                                    latency_ms=ticket_ms,
+                                    details={"ticket_id": ticket_out["ticket_id"]},
+                                )
+                            )
 
         # --- Stage 4: Reviewer / Critic Agent (Grounded Synthesis) ---
         t5 = time.perf_counter()
         evidence_blocks = [
-            f"- {h['citation']} ({h['title']}): {h['content'][:260].replace(chr(10), ' ')}"
+            f"- {h['citation']} ({h['title']}): {h['content'].replace(chr(10), ' ')}"
             for h in hits
         ]
         ops_summary = []
+        if intent in {"sre_operations", "hybrid_ops_and_knowledge"} and not target_service:
+            ops_summary.append(
+                "No service was identified, so no remediation ran. Which service do you mean: "
+                + ", ".join(SERVICE_ALIASES) + "?"
+            )
         if health_snapshot:
             ops_summary.append(
                 f"Service Telemetry ({health_snapshot.get('service')}): "
@@ -263,8 +346,10 @@ class MultiAgentOrchestrator:
             elif "ticket" in act:
                 tkt = act["ticket"]
                 ops_summary.append(
-                    f"Ticket Created: {tkt['ticket_id']} [{tkt['severity']}] - {tkt['title']}"
+                    f"Ticket Created: {tkt['ticket_id']} [{tkt.get('severity')}] - {tkt.get('title')}"
                 )
+        for failure in failures:
+            ops_summary.append(f"Tool Failed: {failure}")
 
         synthesis_prompt = "\n".join(
             [
@@ -284,6 +369,19 @@ class MultiAgentOrchestrator:
             ),
             user_prompt=synthesis_prompt,
         )
+        if llm_resp.fallback_reason:
+            warnings.append(llm_resp.fallback_reason)
+        answer = llm_resp.content
+        known = set(citations)
+        for h in hits:
+            known.update(CITATION_PATTERN.findall(h["content"]))
+        known.update(CITATION_PATTERN.findall(sanitized_query))
+        ungrounded = sorted(set(CITATION_PATTERN.findall(answer)) - known)
+        if ungrounded:
+            warnings.append(f"Answer cites chunks that were not retrieved: {', '.join(ungrounded)}")
+        missing_failures = [f"Tool Failed: {f}" for f in failures if f not in answer]
+        if missing_failures:
+            answer = "\n".join([answer, *missing_failures])
         trace.append(
             AgentStep(
                 agent="ReviewerAgent",
@@ -293,6 +391,7 @@ class MultiAgentOrchestrator:
                     "provider": llm_resp.provider,
                     "model": llm_resp.model,
                     "grounded_citations": len(citations),
+                    "ungrounded_citations": ungrounded,
                     "tokens": {
                         "prompt": llm_resp.prompt_tokens,
                         "completion": llm_resp.completion_tokens,
@@ -315,9 +414,9 @@ class MultiAgentOrchestrator:
         )
         return OrchestrationResult(
             run_id=run_id,
-            status="completed",
+            status="partial" if failures else "completed",
             intent=intent,
-            answer=llm_resp.content,
+            answer=answer,
             citations=citations,
             actions_taken=actions_taken,
             trace=trace,
