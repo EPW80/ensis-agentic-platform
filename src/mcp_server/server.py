@@ -63,6 +63,15 @@ SERVICE_PLAYBOOKS: dict[str, frozenset[str]] = {
 }
 
 
+def new_service_state() -> dict[str, dict[str, Any]]:
+    return {k: dict(v) for k, v in DEFAULT_SERVICE_TELEMETRY.items()}
+
+
+def reset_service_state(state: dict[str, dict[str, Any]]) -> None:
+    state.clear()
+    state.update(new_service_state())
+
+
 def build_mcp_server(
     rag_engine: HybridRAGEngine,
     ticket_store: TicketStore,
@@ -72,7 +81,7 @@ def build_mcp_server(
     telemetry_state: dict[str, dict[str, Any]] = (
         service_state
         if service_state is not None
-        else {k: dict(v) for k, v in DEFAULT_SERVICE_TELEMETRY.items()}
+        else new_service_state()
     )
 
     server = MCPServer(

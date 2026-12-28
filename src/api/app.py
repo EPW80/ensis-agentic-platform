@@ -15,7 +15,7 @@ from src.agents.mcp_bridge import MCPToolBridge
 from src.agents.orchestrator import MultiAgentOrchestrator
 from src.config import Settings, get_settings
 from src.llm.provider import LLMProvider
-from src.mcp_server.server import build_mcp_server
+from src.mcp_server.server import build_mcp_server, new_service_state, reset_service_state
 from src.observability.telemetry import configure_logging, get_logger, metrics
 from src.rag.engine import HybridRAGEngine
 from src.storage.tickets import DEFAULT_TICKET_LIMIT, MAX_TICKET_LIMIT, TicketStore
@@ -57,7 +57,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     rag_engine = HybridRAGEngine()
     loaded_chunks = rag_engine.ingest_directory(cfg.data_dir / "kb")
     ticket_store = TicketStore(cfg.db_path)
-    mcp_server = build_mcp_server(rag_engine=rag_engine, ticket_store=ticket_store)
+    service_state = new_service_state()
+    mcp_server = build_mcp_server(
+        rag_engine=rag_engine, ticket_store=ticket_store, service_state=service_state
+    )
     mcp_bridge = MCPToolBridge(mcp_server)
     llm_provider = LLMProvider(cfg)
     orchestrator = MultiAgentOrchestrator(mcp_bridge=mcp_bridge, llm=llm_provider)
@@ -127,6 +130,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "service": cfg.app_name,
             "version": cfg.app_version,
             "llm_provider": llm_provider.provider_name,
+            "dev_tools": cfg.app_env == "development",
         }
 
     @app.get("/ready", tags=["Operations"])
@@ -199,6 +203,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if ticket is None:
             raise HTTPException(status_code=404, detail=f"Ticket '{ticket_id}' not found")
         return ticket
+
+    if cfg.app_env == "development":
+
+        @app.post("/api/v1/dev/reset-services", tags=["Development"], dependencies=[Depends(verify_api_key)])
+        async def reset_services() -> dict[str, Any]:
+            reset_service_state(service_state)
+            return {"status": "reset", "services": {k: v["status"] for k, v in service_state.items()}}
 
     return app
 
