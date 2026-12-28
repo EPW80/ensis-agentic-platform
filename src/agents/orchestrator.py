@@ -22,6 +22,36 @@ from src.security.guardrails import evaluate_input
 
 logger = get_logger("ensis.orchestrator")
 
+SERVICE_ALIASES: dict[str, re.Pattern[str]] = {
+    "app-service-api": re.compile(r"\bapp[\s_-]?services?(?:[\s_-]api)?\b"),
+    "azure-openai": re.compile(r"\b(?:azure[\s_-]?)?open[\s_-]?ai\b"),
+    "azure-functions-indexer": re.compile(
+        r"\b(?:azure[\s_-]?functions?(?:[\s_-]indexer)?|function[\s_-]app|functions?[\s_-]indexer|indexer)\b"
+    ),
+}
+
+SERVICE_SYMPTOMS: dict[str, re.Pattern[str]] = {
+    "azure-openai": re.compile(r"\b(?:429|throttl\w*|tpm)\b"),
+    "azure-functions-indexer": re.compile(r"\bqueue\s+(?:backlog|depth|buildup)\b"),
+    "app-service-api": re.compile(r"\b(?:503|high\s+latency|cpu\s+(?:spike|usage|is\s+high))\b"),
+}
+
+OPS_PATTERN = re.compile(
+    r"\b(remediate|fix|scale\s+out|restart|check\s+health|incident|outage|"
+    r"degraded|throttl\w*|ticket|503|429|high\s+latency|cpu\s+spike|"
+    r"queue\s+(?:backlog|depth|buildup))\b"
+)
+KNOWLEDGE_PATTERN = re.compile(r"\b(?:polic(?:y|ies)|architecture|slas?|runbooks?)\b")
+INFORMATIONAL_PATTERN = re.compile(
+    r"^\s*(?:please\s+)?(?:what\s+(?:is|are|was|were|does|do|should|would)|what's|"
+    r"how\s+(?:do|does|can|should|would|to)|why\s+(?:do|does|would)|when\s+should|"
+    r"explain|describe|define|tell\s+me\s+about)\b"
+    r"|\bwhat\s+does\b.*\bmean\b"
+)
+ACTION_COMMAND_PATTERN = re.compile(
+    r"(?:^|[.;,!?]\s*|\b(?:please|and|then|now)\s+)(?:remediate|fix|scale\s+out|restart|check\s+health)\b"
+)
+
 
 @dataclass
 class AgentStep:
@@ -76,25 +106,26 @@ class MultiAgentOrchestrator:
         self.mcp = mcp_bridge
         self.llm = llm
 
+    @staticmethod
+    def _find_service(q: str) -> str | None:
+        named = [(m.start(), name) for name, pat in SERVICE_ALIASES.items() if (m := pat.search(q))]
+        if named:
+            return min(named)[1]
+        for name, pat in SERVICE_SYMPTOMS.items():
+            if pat.search(q):
+                return name
+        return None
+
     def _classify_intent(self, query: str) -> tuple[str, str | None]:
         q = query.lower()
-        service: str | None = None
-        if "app-service" in q or "app service" in q or "503" in q or "high latency" in q or "cpu" in q:
-            service = "app-service-api"
-        elif "openai" in q or "429" in q or "throttl" in q or "tpm" in q:
-            service = "azure-openai"
-        elif "function" in q or "indexer" in q or "queue" in q:
-            service = "azure-functions-indexer"
-
-        ops_pattern = re.compile(
-            r"\b(remediate|fix|scale\s+out|restart|check\s+health|incident|outage|"
-            r"degraded|throttl\w*|ticket|503|429|high\s+latency|cpu\s+spike)\b"
-        )
-        is_ops = bool(ops_pattern.search(q))
-        if is_ops and ("policy" in q or "architecture" in q or "sla" in q or "runbook" in q):
-            return "hybrid_ops_and_knowledge", service or "app-service-api"
+        service = self._find_service(q)
+        is_ops = bool(OPS_PATTERN.search(q))
+        if is_ops and INFORMATIONAL_PATTERN.search(q) and not ACTION_COMMAND_PATTERN.search(q):
+            is_ops = False
+        if is_ops and KNOWLEDGE_PATTERN.search(q):
+            return "hybrid_ops_and_knowledge", service
         if is_ops:
-            return "sre_operations", service or "app-service-api"
+            return "sre_operations", service
         return "knowledge_rag", service
 
     async def run(self, user_query: str, auto_remediate: bool = True) -> OrchestrationResult:
@@ -248,6 +279,11 @@ class MultiAgentOrchestrator:
             for h in hits
         ]
         ops_summary = []
+        if intent in {"sre_operations", "hybrid_ops_and_knowledge"} and not target_service:
+            ops_summary.append(
+                "No service was identified, so no remediation ran. Which service do you mean: "
+                + ", ".join(SERVICE_ALIASES) + "?"
+            )
         if health_snapshot:
             ops_summary.append(
                 f"Service Telemetry ({health_snapshot.get('service')}): "
