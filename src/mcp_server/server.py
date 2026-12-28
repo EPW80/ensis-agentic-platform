@@ -22,6 +22,7 @@ from mcp.server.mcpserver import MCPServer
 from src.config import get_settings
 from src.rag.engine import HybridRAGEngine
 from src.security.guardrails import ALLOWED_REMEDIATION_ACTIONS, validate_remediation_action
+from src.storage.documents import DocumentStore, load_knowledge_base
 from src.storage.tickets import TicketStore
 
 # Simulated live Azure PaaS service telemetry state (mutated by remediation playbooks)
@@ -63,6 +64,15 @@ SERVICE_PLAYBOOKS: dict[str, frozenset[str]] = {
 }
 
 
+def new_service_state() -> dict[str, dict[str, Any]]:
+    return {k: dict(v) for k, v in DEFAULT_SERVICE_TELEMETRY.items()}
+
+
+def reset_service_state(state: dict[str, dict[str, Any]]) -> None:
+    state.clear()
+    state.update(new_service_state())
+
+
 def build_mcp_server(
     rag_engine: HybridRAGEngine,
     ticket_store: TicketStore,
@@ -72,7 +82,7 @@ def build_mcp_server(
     telemetry_state: dict[str, dict[str, Any]] = (
         service_state
         if service_state is not None
-        else {k: dict(v) for k, v in DEFAULT_SERVICE_TELEMETRY.items()}
+        else new_service_state()
     )
 
     server = MCPServer(
@@ -180,9 +190,9 @@ def build_mcp_server(
         )
 
     @server.tool()
-    def list_tickets(status: str = "") -> dict[str, Any]:
+    def list_tickets(status: str = "", limit: int = 50) -> dict[str, Any]:
         """List operational tickets, optionally filtered by status (e.g. 'open')."""
-        tickets = ticket_store.list_tickets(status=status or None)
+        tickets = ticket_store.list_tickets(status=status or None, limit=limit)
         return {"count": len(tickets), "tickets": tickets}
 
     @server.resource("ensis://telemetry/services")
@@ -196,8 +206,7 @@ def build_mcp_server(
 def main() -> None:
     """Run the MCP server over stdio for external MCP hosts (Claude Desktop, Cursor, VS Code)."""
     settings = get_settings()
-    rag = HybridRAGEngine()
-    rag.ingest_directory(settings.data_dir / "kb")
+    rag = load_knowledge_base(settings.data_dir / "kb", DocumentStore(settings.db_path))
     tickets = TicketStore(settings.db_path)
     mcp_server = build_mcp_server(rag_engine=rag, ticket_store=tickets)
     mcp_server.run(transport="stdio")
