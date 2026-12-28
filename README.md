@@ -68,6 +68,8 @@ make run
 # Swagger API: http://localhost:8000/docs
 ```
 
+Remediation is opt-in: `auto_remediate` defaults to `false` on `/api/v1/agent/run`. The console's incident presets and the Azure Functions webhook turn it on explicitly.
+
 ### 3. Run the Standalone MCP Server (stdio)
 ```bash
 make mcp
@@ -91,3 +93,5 @@ az deployment group create \
 cd dotnet-client/EnsisAgentClient
 AGENT_API_BASE_URL=http://localhost:8000 dotnet run
 ```
+
+With no arguments, the runner executes a sample incident with remediation enabled. Pass a query as arguments to run it with remediation off.

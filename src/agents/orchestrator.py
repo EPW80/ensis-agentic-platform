@@ -130,7 +130,7 @@ class MultiAgentOrchestrator:
             return "sre_operations", service
         return "knowledge_rag", service
 
-    async def run(self, user_query: str, auto_remediate: bool = True) -> OrchestrationResult:
+    async def run(self, user_query: str, auto_remediate: bool = False) -> OrchestrationResult:
         run_id = f"run-{uuid.uuid4().hex[:10]}"
         started_all = time.perf_counter()
         trace: list[AgentStep] = []

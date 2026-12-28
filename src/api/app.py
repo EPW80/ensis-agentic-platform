@@ -26,7 +26,7 @@ logger = get_logger("ensis.api")
 class AgentRunRequest(BaseModel):
     query: str = Field(..., min_length=2, max_length=4000, description="User or SRE request")
     auto_remediate: bool = Field(
-        default=True,
+        default=False,
         description="Allow OperationsAgent to execute allow-listed remediation playbooks via MCP",
     )
 

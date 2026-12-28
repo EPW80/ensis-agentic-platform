@@ -6,7 +6,7 @@ namespace EnsisAgentClient;
 
 public sealed record AgentRunRequest(
     [property: JsonPropertyName("query")] string Query,
-    [property: JsonPropertyName("auto_remediate")] bool AutoRemediate = true
+    [property: JsonPropertyName("auto_remediate")] bool AutoRemediate = false
 );
 
 public sealed record AgentStepDto(
@@ -61,7 +61,7 @@ public sealed class AgentPlatformClient
 
     public async Task<AgentRunResponse> RunAgentAsync(
         string query,
-        bool autoRemediate = true,
+        bool autoRemediate = false,
         CancellationToken ct = default)
     {
         var payload = new AgentRunRequest(query, autoRemediate);

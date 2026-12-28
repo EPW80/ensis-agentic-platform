@@ -20,7 +20,7 @@ var query = args.Length > 0
     : "app-service-api is experiencing high latency and 503 errors; check health and remediate per runbook.";
 
 Console.WriteLine($"\nRunning Multi-Agent Orchestrator for: \"{query}\"\n");
-var result = await client.RunAgentAsync(query);
+var result = await client.RunAgentAsync(query, autoRemediate: args.Length == 0);
 
 Console.WriteLine($"Run ID   : {result.RunId}");
 Console.WriteLine($"Status   : {result.Status} | Intent: {result.Intent} | Latency: {result.TotalLatencyMs:F2} ms");
