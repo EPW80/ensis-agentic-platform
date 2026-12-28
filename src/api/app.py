@@ -32,7 +32,7 @@ class AgentRunRequest(BaseModel):
 
 
 class IngestDocumentRequest(BaseModel):
-    doc_id: str = Field(..., min_length=1, max_length=120)
+    doc_id: str = Field(..., min_length=1, max_length=120, pattern=r"^[A-Za-z0-9._-]+$")
     title: str = Field(..., min_length=1, max_length=250)
     content: str = Field(..., min_length=10)
     metadata: dict[str, Any] = Field(default_factory=dict)

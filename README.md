@@ -68,7 +68,7 @@ make run
 # Swagger API: http://localhost:8000/docs
 ```
 
-Remediation is opt-in: `auto_remediate` defaults to `false` on `/api/v1/agent/run`. The console's incident presets and the Azure Functions webhook turn it on explicitly.
+Remediation is opt-in: `auto_remediate` defaults to `false` on `/api/v1/agent/run`. The console's incident presets and the Azure Functions webhook turn it on explicitly. If `API_KEY` is set, enter it in the console's API Key field.
 
 ### 3. Run the Standalone MCP Server (stdio)
 ```bash
