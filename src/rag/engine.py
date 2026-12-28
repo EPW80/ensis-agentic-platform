@@ -213,14 +213,26 @@ class HybridRAGEngine:
         total_chunks = 0
         if not directory.exists():
             return 0
-        for file_path in sorted(directory.glob("*")):
-            if file_path.suffix.lower() not in {".md", ".txt"}:
-                continue
+        files = [
+            path for path in sorted(directory.glob("*"))
+            if path.is_file() and path.suffix.lower() in {".md", ".txt"}
+        ]
+        reserved_ids = {path.stem for path in files}
+        assigned_ids: set[str] = set()
+        for file_path in files:
+            doc_id = file_path.stem
+            if doc_id in assigned_ids:
+                doc_id = file_path.name
+                suffix = 2
+                while doc_id in reserved_ids or doc_id in assigned_ids:
+                    doc_id = f"{file_path.name}.{suffix}"
+                    suffix += 1
+            assigned_ids.add(doc_id)
             text = file_path.read_text(encoding="utf-8")
             first_line = text.strip().splitlines()[0] if text.strip() else file_path.stem
             title = first_line.lstrip("# ").strip() or file_path.stem
             total_chunks += self.ingest_document(
-                doc_id=file_path.stem,
+                doc_id=doc_id,
                 title=title,
                 content=text,
                 metadata={"source": str(file_path.name)},
