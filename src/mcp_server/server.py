@@ -56,6 +56,13 @@ DEFAULT_SERVICE_TELEMETRY: dict[str, dict[str, Any]] = {
 }
 
 
+SERVICE_PLAYBOOKS: dict[str, frozenset[str]] = {
+    "app-service-api": frozenset({"scale_out", "flush_cache", "restart_instance"}),
+    "azure-openai": frozenset({"enable_circuit_breaker"}),
+    "azure-functions-indexer": frozenset({"restart_instance", "rotate_webhook_secret"}),
+}
+
+
 def build_mcp_server(
     rag_engine: HybridRAGEngine,
     ticket_store: TicketStore,
@@ -121,7 +128,16 @@ def build_mcp_server(
                 "available_services": sorted(telemetry_state.keys()),
             }
 
+        applicable = SERVICE_PLAYBOOKS.get(key, frozenset())
+        if action_norm not in applicable:
+            return {
+                "executed": False,
+                "error": f"Action '{action_norm}' does not apply to service '{key}'.",
+                "allowed_actions": sorted(applicable),
+            }
+
         svc = telemetry_state[key]
+        executed_at = datetime.now(timezone.utc).isoformat()
         if action_norm == "scale_out":
             svc["instances"] = svc.get("instances", 2) + 2
             svc["cpu_percent"] = round(svc.get("cpu_percent", 80.0) * 0.55, 1)
@@ -134,14 +150,17 @@ def build_mcp_server(
             svc["http_429_rate_percent"] = 0.5
             svc["status"] = "mitigated"
         elif action_norm == "restart_instance":
-            svc["queue_depth"] = 0
+            if "queue_depth" in svc:
+                svc["queue_depth"] = 0
             svc["status"] = "healthy"
+        elif action_norm == "rotate_webhook_secret":
+            svc["webhook_secret_rotated_at"] = executed_at
 
         return {
             "executed": True,
             "service": key,
             "action": action_norm,
-            "executed_at": datetime.now(timezone.utc).isoformat(),
+            "executed_at": executed_at,
             "post_state": dict(svc),
         }
 
