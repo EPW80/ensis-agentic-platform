@@ -9,6 +9,7 @@ Coordinates four specialized agents over a shared MCP tool plane:
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 import uuid
@@ -105,6 +106,7 @@ class MultiAgentOrchestrator:
     def __init__(self, mcp_bridge: MCPToolBridge, llm: LLMProvider) -> None:
         self.mcp = mcp_bridge
         self.llm = llm
+        self._service_locks: dict[str, asyncio.Lock] = {}
 
     @staticmethod
     def _find_service(q: str) -> str | None:
@@ -205,72 +207,74 @@ class MultiAgentOrchestrator:
         # --- Stage 3: Operations / SRE Agent (Conditional MCP tools) ---
         health_snapshot: dict[str, Any] | None = None
         if intent in {"sre_operations", "hybrid_ops_and_knowledge"} and target_service:
-            t2 = time.perf_counter()
-            health_call = await self.mcp.invoke(
-                "check_service_health",
-                {"service_name": target_service},
-            )
-            health_snapshot = health_call["output"]
-            trace.append(
-                AgentStep(
-                    agent="OperationsAgent",
-                    action="mcp:check_service_health",
-                    latency_ms=(time.perf_counter() - t2) * 1000,
-                    details={"service": target_service, "status": health_snapshot.get("status")},
+            lock = self._service_locks.setdefault(target_service, asyncio.Lock())
+            async with lock:
+                t2 = time.perf_counter()
+                health_call = await self.mcp.invoke(
+                    "check_service_health",
+                    {"service_name": target_service},
                 )
-            )
-
-            status = health_snapshot.get("status", "healthy")
-            if auto_remediate and status in {"degraded", "throttled"}:
-                remediation_action = (
-                    "scale_out"
-                    if target_service == "app-service-api"
-                    else "enable_circuit_breaker"
-                    if target_service == "azure-openai"
-                    else "restart_instance"
-                )
-                t3 = time.perf_counter()
-                rem_call = await self.mcp.invoke(
-                    "run_remediation_playbook",
-                    {"service_name": target_service, "action": remediation_action},
-                )
-                actions_taken.append(rem_call["output"])
+                health_snapshot = health_call["output"]
                 trace.append(
                     AgentStep(
                         agent="OperationsAgent",
-                        action="mcp:run_remediation_playbook",
-                        latency_ms=(time.perf_counter() - t3) * 1000,
-                        details={
-                            "service": target_service,
-                            "remediation": remediation_action,
-                            "executed": rem_call["output"].get("executed"),
+                        action="mcp:check_service_health",
+                        latency_ms=(time.perf_counter() - t2) * 1000,
+                        details={"service": target_service, "status": health_snapshot.get("status")},
+                    )
+                )
+
+                status = health_snapshot.get("status", "healthy")
+                if auto_remediate and status in {"degraded", "throttled"}:
+                    remediation_action = (
+                        "scale_out"
+                        if target_service == "app-service-api"
+                        else "enable_circuit_breaker"
+                        if target_service == "azure-openai"
+                        else "restart_instance"
+                    )
+                    t3 = time.perf_counter()
+                    rem_call = await self.mcp.invoke(
+                        "run_remediation_playbook",
+                        {"service_name": target_service, "action": remediation_action},
+                    )
+                    actions_taken.append(rem_call["output"])
+                    trace.append(
+                        AgentStep(
+                            agent="OperationsAgent",
+                            action="mcp:run_remediation_playbook",
+                            latency_ms=(time.perf_counter() - t3) * 1000,
+                            details={
+                                "service": target_service,
+                                "remediation": remediation_action,
+                                "executed": rem_call["output"].get("executed"),
+                            },
+                        )
+                    )
+
+                    t4 = time.perf_counter()
+                    severity = "P1" if target_service == "azure-openai" else "P2"
+                    ticket_call = await self.mcp.invoke(
+                        "create_support_ticket",
+                        {
+                            "title": f"Auto-remediated {status} state on {target_service}",
+                            "severity": severity,
+                            "summary": (
+                                f"Triggered by query: {sanitized_query}. "
+                                f"Executed '{remediation_action}' per runbook."
+                            ),
+                            "owner": "ai-platform-sre",
                         },
                     )
-                )
-
-                t4 = time.perf_counter()
-                severity = "P1" if target_service == "azure-openai" else "P2"
-                ticket_call = await self.mcp.invoke(
-                    "create_support_ticket",
-                    {
-                        "title": f"Auto-remediated {status} state on {target_service}",
-                        "severity": severity,
-                        "summary": (
-                            f"Triggered by query: {sanitized_query}. "
-                            f"Executed '{remediation_action}' per runbook."
-                        ),
-                        "owner": "ai-platform-sre",
-                    },
-                )
-                actions_taken.append({"ticket": ticket_call["output"]})
-                trace.append(
-                    AgentStep(
-                        agent="OperationsAgent",
-                        action="mcp:create_support_ticket",
-                        latency_ms=(time.perf_counter() - t4) * 1000,
-                        details={"ticket_id": ticket_call["output"].get("ticket_id")},
+                    actions_taken.append({"ticket": ticket_call["output"]})
+                    trace.append(
+                        AgentStep(
+                            agent="OperationsAgent",
+                            action="mcp:create_support_ticket",
+                            latency_ms=(time.perf_counter() - t4) * 1000,
+                            details={"ticket_id": ticket_call["output"].get("ticket_id")},
+                        )
                     )
-                )
 
         # --- Stage 4: Reviewer / Critic Agent (Grounded Synthesis) ---
         t5 = time.perf_counter()
