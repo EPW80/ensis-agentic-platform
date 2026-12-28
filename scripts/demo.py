@@ -47,7 +47,7 @@ async def main() -> None:
             label, prompt = scenarios[i], scenarios[i + 1]
             print(f"\n--- {label} ---")
             print(f"Prompt: {prompt}")
-            res = await orchestrator.run(prompt)
+            res = await orchestrator.run(prompt, auto_remediate=True)
             print(
                 json.dumps(
                     {

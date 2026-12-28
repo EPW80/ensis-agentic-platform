@@ -22,6 +22,7 @@ from mcp.server.mcpserver import MCPServer
 from src.config import get_settings
 from src.rag.engine import HybridRAGEngine
 from src.security.guardrails import ALLOWED_REMEDIATION_ACTIONS, validate_remediation_action
+from src.storage.documents import DocumentStore, load_knowledge_base
 from src.storage.tickets import TicketStore
 
 # Simulated live Azure PaaS service telemetry state (mutated by remediation playbooks)
@@ -56,6 +57,22 @@ DEFAULT_SERVICE_TELEMETRY: dict[str, dict[str, Any]] = {
 }
 
 
+SERVICE_PLAYBOOKS: dict[str, frozenset[str]] = {
+    "app-service-api": frozenset({"scale_out", "flush_cache", "restart_instance"}),
+    "azure-openai": frozenset({"enable_circuit_breaker"}),
+    "azure-functions-indexer": frozenset({"restart_instance", "rotate_webhook_secret"}),
+}
+
+
+def new_service_state() -> dict[str, dict[str, Any]]:
+    return {k: dict(v) for k, v in DEFAULT_SERVICE_TELEMETRY.items()}
+
+
+def reset_service_state(state: dict[str, dict[str, Any]]) -> None:
+    state.clear()
+    state.update(new_service_state())
+
+
 def build_mcp_server(
     rag_engine: HybridRAGEngine,
     ticket_store: TicketStore,
@@ -65,7 +82,7 @@ def build_mcp_server(
     telemetry_state: dict[str, dict[str, Any]] = (
         service_state
         if service_state is not None
-        else {k: dict(v) for k, v in DEFAULT_SERVICE_TELEMETRY.items()}
+        else new_service_state()
     )
 
     server = MCPServer(
@@ -121,7 +138,16 @@ def build_mcp_server(
                 "available_services": sorted(telemetry_state.keys()),
             }
 
+        applicable = SERVICE_PLAYBOOKS.get(key, frozenset())
+        if action_norm not in applicable:
+            return {
+                "executed": False,
+                "error": f"Action '{action_norm}' does not apply to service '{key}'.",
+                "allowed_actions": sorted(applicable),
+            }
+
         svc = telemetry_state[key]
+        executed_at = datetime.now(timezone.utc).isoformat()
         if action_norm == "scale_out":
             svc["instances"] = svc.get("instances", 2) + 2
             svc["cpu_percent"] = round(svc.get("cpu_percent", 80.0) * 0.55, 1)
@@ -134,14 +160,17 @@ def build_mcp_server(
             svc["http_429_rate_percent"] = 0.5
             svc["status"] = "mitigated"
         elif action_norm == "restart_instance":
-            svc["queue_depth"] = 0
+            if "queue_depth" in svc:
+                svc["queue_depth"] = 0
             svc["status"] = "healthy"
+        elif action_norm == "rotate_webhook_secret":
+            svc["webhook_secret_rotated_at"] = executed_at
 
         return {
             "executed": True,
             "service": key,
             "action": action_norm,
-            "executed_at": datetime.now(timezone.utc).isoformat(),
+            "executed_at": executed_at,
             "post_state": dict(svc),
         }
 
@@ -161,9 +190,9 @@ def build_mcp_server(
         )
 
     @server.tool()
-    def list_tickets(status: str = "") -> dict[str, Any]:
+    def list_tickets(status: str = "", limit: int = 50) -> dict[str, Any]:
         """List operational tickets, optionally filtered by status (e.g. 'open')."""
-        tickets = ticket_store.list_tickets(status=status or None)
+        tickets = ticket_store.list_tickets(status=status or None, limit=limit)
         return {"count": len(tickets), "tickets": tickets}
 
     @server.resource("ensis://telemetry/services")
@@ -177,8 +206,7 @@ def build_mcp_server(
 def main() -> None:
     """Run the MCP server over stdio for external MCP hosts (Claude Desktop, Cursor, VS Code)."""
     settings = get_settings()
-    rag = HybridRAGEngine()
-    rag.ingest_directory(settings.data_dir / "kb")
+    rag = load_knowledge_base(settings.data_dir / "kb", DocumentStore(settings.db_path))
     tickets = TicketStore(settings.db_path)
     mcp_server = build_mcp_server(rag_engine=rag, ticket_store=tickets)
     mcp_server.run(transport="stdio")
