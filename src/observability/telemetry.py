@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import statistics
 import time
 from collections import defaultdict
@@ -30,15 +31,30 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, default=str)
 
 
-def get_logger(name: str, level: str = "INFO") -> logging.Logger:
+_loggers: list[logging.Logger] = []
+
+
+def _resolve_level(level: str) -> int:
+    resolved = logging.getLevelName(level.strip().upper())
+    return resolved if isinstance(resolved, int) else logging.INFO
+
+
+def get_logger(name: str, level: str | None = None) -> logging.Logger:
     logger = logging.getLogger(name)
     if not logger.handlers:
         handler = logging.StreamHandler()
         handler.setFormatter(JsonFormatter())
         logger.addHandler(handler)
-    logger.setLevel(getattr(logging, level.upper(), logging.INFO))
+        _loggers.append(logger)
+    logger.setLevel(_resolve_level(level or os.getenv("LOG_LEVEL", "INFO")))
     logger.propagate = False
     return logger
+
+
+def configure_logging(level: str) -> None:
+    resolved = _resolve_level(level)
+    for logger in _loggers:
+        logger.setLevel(resolved)
 
 
 @dataclass

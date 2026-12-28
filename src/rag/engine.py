@@ -20,9 +20,16 @@ STOPWORDS = frozenset(
     {
         "the", "a", "an", "and", "or", "for", "to", "of", "in", "on", "at",
         "is", "are", "was", "were", "be", "by", "with", "as", "from", "that",
-        "this", "it", "if", "via", "into", "all",
+        "this", "it", "if", "via", "into", "all", "what", "how", "do", "does", "our",
+        "we", "you", "your", "my", "me", "can", "please", "about",
     }
 )
+HEADING_ONLY_RE = re.compile(r"^#{1,3}\s[^\n]*$")
+MIN_VECTOR_SCORE = 0.15
+
+
+def _stem(token: str) -> str:
+    return token[:5]
 
 
 def tokenize(text: str) -> list[str]:
@@ -60,6 +67,8 @@ class DocumentChunk:
     metadata: dict[str, Any] = field(default_factory=dict)
     tokens: list[str] = field(default_factory=list)
     embedding: list[float] = field(default_factory=list)
+    term_counts: Counter[str] = field(default_factory=Counter)
+    stems: frozenset[str] = frozenset()
 
     @property
     def citation(self) -> str:
@@ -100,23 +109,67 @@ class HybridRAGEngine:
         self._doc_freq: Counter[str] = Counter()
         self._avg_doc_len: float = 0.0
 
-    def _chunk_text(self, text: str) -> list[str]:
-        sections = re.split(r"\n(?=#{1,3}\s)", text.strip())
-        result: list[str] = []
-        for section in sections:
-            section = section.strip()
+    def _sections(self, text: str) -> list[str]:
+        sections: list[str] = []
+        pending = ""
+        for raw in re.split(r"\n(?=#{1,3}\s)", text.strip()):
+            section = raw.strip()
             if not section:
                 continue
+            if HEADING_ONLY_RE.match(section):
+                pending = f"{pending}\n\n{section}".strip()
+                continue
+            sections.append(f"{pending}\n\n{section}".strip() if pending else section)
+            pending = ""
+        if pending:
+            if sections:
+                sections[-1] = f"{sections[-1]}\n\n{pending}"
+            else:
+                sections.append(pending)
+        return sections
+
+    def _units(self, section: str) -> list[str]:
+        units: list[str] = []
+        for line in section.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            pieces = [line] if len(line) <= self.chunk_size else re.split(r"(?<=[.!?])\s+", line)
+            for piece in pieces:
+                while len(piece) > self.chunk_size:
+                    cut = piece.rfind(" ", 0, self.chunk_size)
+                    cut = cut if cut > 0 else self.chunk_size
+                    units.append(piece[:cut].strip())
+                    piece = piece[cut:].strip()
+                if piece:
+                    units.append(piece)
+        return units
+
+    def _chunk_text(self, text: str) -> list[str]:
+        result: list[str] = []
+        for section in self._sections(text):
             if len(section) <= self.chunk_size:
                 result.append(section)
-            else:
-                start = 0
-                while start < len(section):
-                    end = min(len(section), start + self.chunk_size)
-                    result.append(section[start:end].strip())
-                    if end >= len(section):
-                        break
-                    start = max(start + 1, end - self.chunk_overlap)
+                continue
+            current: list[str] = []
+            size = 0
+            for unit in self._units(section):
+                if current and size + len(unit) + 1 > self.chunk_size:
+                    result.append("\n".join(current))
+                    overlap: list[str] = []
+                    overlap_size = 0
+                    for prev in reversed(current):
+                        if overlap_size + len(prev) + 1 > self.chunk_overlap:
+                            break
+                        overlap.insert(0, prev)
+                        overlap_size += len(prev) + 1
+                    if overlap_size + len(unit) + 1 > self.chunk_size:
+                        overlap, overlap_size = [], 0
+                    current, size = overlap, overlap_size
+                current.append(unit)
+                size += len(unit) + 1
+            if current:
+                result.append("\n".join(current))
         return result
 
     def _rebuild_stats(self) -> None:
@@ -124,7 +177,7 @@ class HybridRAGEngine:
         total_len = 0
         for chunk in self.chunks:
             total_len += len(chunk.tokens)
-            for term in set(chunk.tokens):
+            for term in chunk.term_counts:
                 self._doc_freq[term] += 1
         self._avg_doc_len = (total_len / len(self.chunks)) if self.chunks else 1.0
 
@@ -139,14 +192,17 @@ class HybridRAGEngine:
         self.chunks = [c for c in self.chunks if c.doc_id != doc_id]
         pieces = self._chunk_text(content)
         for idx, piece in enumerate(pieces):
+            tokens = tokenize(f"{title} {piece}")
             chunk = DocumentChunk(
                 doc_id=doc_id,
                 chunk_index=idx,
                 title=title,
                 content=piece,
                 metadata=metadata or {},
-                tokens=tokenize(f"{title} {piece}"),
+                tokens=tokens,
                 embedding=hashed_embedding(f"{title} {piece}"),
+                term_counts=Counter(tokens),
+                stems=frozenset(_stem(t) for t in tokens),
             )
             self.chunks.append(chunk)
         self._rebuild_stats()
@@ -175,7 +231,7 @@ class HybridRAGEngine:
         if not chunk.tokens or not query_tokens:
             return 0.0
         n_docs = len(self.chunks)
-        tf_counts = Counter(chunk.tokens)
+        tf_counts = chunk.term_counts
         doc_len = len(chunk.tokens)
         score = 0.0
         for term in query_tokens:
@@ -190,9 +246,9 @@ class HybridRAGEngine:
 
     def search(self, query: str, top_k: int = 3) -> list[RetrievalHit]:
         """Hybrid BM25 + dense vector search fused via Reciprocal Rank Fusion."""
-        if not self.chunks:
-            return []
         query_tokens = tokenize(query)
+        if not self.chunks or not query_tokens:
+            return []
         query_vec = hashed_embedding(query)
 
         bm25_scores = [self._bm25_score(query_tokens, c) for c in self.chunks]
@@ -206,7 +262,12 @@ class HybridRAGEngine:
 
         rrf_k = 60.0
         scored: list[tuple[float, int]] = []
+        query_stems = {_stem(t) for t in query_tokens if len(t) >= 4}
         for idx in range(len(self.chunks)):
+            if bm25_scores[idx] <= 0 and (
+                vec_scores[idx] < MIN_VECTOR_SCORE or query_stems.isdisjoint(self.chunks[idx].stems)
+            ):
+                continue
             rrf = (1.0 / (rrf_k + bm25_rank[idx])) + (1.0 / (rrf_k + vec_rank[idx]))
             # Light boost when lexical match is non-zero so exact domain terms surface first
             if bm25_scores[idx] > 0:
