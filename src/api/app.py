@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -18,7 +18,7 @@ from src.llm.provider import LLMProvider
 from src.mcp_server.server import build_mcp_server
 from src.observability.telemetry import configure_logging, get_logger, metrics
 from src.rag.engine import HybridRAGEngine
-from src.storage.tickets import TicketStore
+from src.storage.tickets import DEFAULT_TICKET_LIMIT, MAX_TICKET_LIMIT, TicketStore
 
 logger = get_logger("ensis.api")
 
@@ -41,6 +41,13 @@ class IngestDocumentRequest(BaseModel):
 class RAGQueryRequest(BaseModel):
     query: str = Field(..., min_length=2, max_length=1000)
     top_k: int = Field(default=3, ge=1, le=10)
+
+
+TicketStatus = Literal["open", "in_progress", "resolved", "closed"]
+
+
+class TicketUpdateRequest(BaseModel):
+    status: TicketStatus
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -179,9 +186,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return result.to_dict()
 
     @app.get("/api/v1/tickets", tags=["Operations"], dependencies=[Depends(verify_api_key)])
-    async def list_tickets(status: str | None = None) -> dict[str, Any]:
-        tickets = ticket_store.list_tickets(status=status)
+    async def list_tickets(
+        status: TicketStatus | None = None,
+        limit: int = Query(default=DEFAULT_TICKET_LIMIT, ge=1, le=MAX_TICKET_LIMIT),
+    ) -> dict[str, Any]:
+        tickets = ticket_store.list_tickets(status=status, limit=limit)
         return {"count": len(tickets), "tickets": tickets}
+
+    @app.patch("/api/v1/tickets/{ticket_id}", tags=["Operations"], dependencies=[Depends(verify_api_key)])
+    async def update_ticket(ticket_id: str, payload: TicketUpdateRequest) -> dict[str, Any]:
+        ticket = ticket_store.update_status(ticket_id, payload.status)
+        if ticket is None:
+            raise HTTPException(status_code=404, detail=f"Ticket '{ticket_id}' not found")
+        return ticket
 
     return app
 

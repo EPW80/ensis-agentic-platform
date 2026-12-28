@@ -222,9 +222,19 @@
       </section>
 
       <section class="card">
-        <h2>Open Tickets &amp; Telemetry <button type="button" id="refreshButton">Refresh</button></h2>
-        <div class="muted" style="margin-bottom:6px;">SQLite Operational Tickets</div>
-        <pre id="ticketsBox" class="scroll">Loading…</pre>
+        <h2>Tickets <button type="button" id="refreshButton">Refresh</button></h2>
+        <div class="row">
+          <label class="muted" for="ticketFilter">Status</label>
+          <select id="ticketFilter">
+            <option value="open">Open</option>
+            <option value="in_progress">In progress</option>
+            <option value="resolved">Resolved</option>
+            <option value="closed">Closed</option>
+            <option value="">All</option>
+          </select>
+        </div>
+        <div class="error-text" id="ticketError" role="alert" hidden></div>
+        <ul class="step-list scroll" id="ticketsList"><li class="muted">Loading…</li></ul>
         <div class="muted" style="margin:12px 0 6px;">Observability Metrics</div>
         <pre id="metricsBox" class="scroll">Loading…</pre>
       </section>
@@ -377,6 +387,36 @@
       await refreshSidebars();
     }
 
+    function renderTickets(tickets) {
+      const list = $("ticketsList");
+      list.replaceChildren();
+      if (!tickets.length) {
+        list.append(el("li", "No tickets match this filter.", "muted"));
+        return;
+      }
+      for (const t of tickets) {
+        let action = el("span", t.status, "muted");
+        if (t.status === "open" || t.status === "in_progress") {
+          action = el("button", "Resolve");
+          action.type = "button";
+          action.addEventListener("click", async () => {
+            action.disabled = true;
+            showError("ticketError", "");
+            try {
+              await api(`/api/v1/tickets/${encodeURIComponent(t.ticket_id)}`, {
+                method: "PATCH", body: { status: "resolved" }
+              });
+              await refreshSidebars();
+            } catch (err) {
+              action.disabled = false;
+              showError("ticketError", err.message);
+            }
+          });
+        }
+        list.append(listItem(`${t.ticket_id} [${t.severity}]`, t.title, action));
+      }
+    }
+
     async function refreshSidebars() {
       try {
         const health = await api("/health");
@@ -387,22 +427,23 @@
         return;
       }
 
+      const filter = $("ticketFilter").value;
       try {
         const [tools, tickets, metrics] = await Promise.all([
           api("/api/v1/mcp/tools"),
-          api("/api/v1/tickets"),
+          api(`/api/v1/tickets${filter ? `?status=${encodeURIComponent(filter)}` : ""}`),
           api("/api/v1/metrics")
         ]);
         showError("authError", "");
         $("toolCount").textContent = `${tools.count} registered`;
         $("toolsList").replaceChildren(...tools.tools.map((t) => listItem(t.name, t.description)));
-        $("ticketsBox").textContent = JSON.stringify(tickets.tickets, null, 2);
+        renderTickets(tickets.tickets);
         $("metricsBox").textContent = JSON.stringify(metrics, null, 2);
       } catch (err) {
         showError("authError", err.status === 401 ? `${err.message}. Enter a valid API key and click Connect.` : err.message);
         $("toolCount").textContent = "";
         $("toolsList").replaceChildren();
-        $("ticketsBox").textContent = "Tickets unavailable.";
+        $("ticketsList").replaceChildren(el("li", "Tickets unavailable.", "muted"));
         $("metricsBox").textContent = "Metrics unavailable.";
       }
     }
@@ -419,6 +460,7 @@
       b.addEventListener("click", () => setPreset(b.dataset.preset)));
     $("runButton").addEventListener("click", runAgent);
     $("refreshButton").addEventListener("click", refreshSidebars);
+    $("ticketFilter").addEventListener("change", refreshSidebars);
 
     setPreset("rag");
     refreshSidebars();

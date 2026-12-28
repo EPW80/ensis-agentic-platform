@@ -14,7 +14,7 @@ Cloud-native **Multi-Agent Orchestration & Enterprise SRE Platform** built with 
 +-----------------------------------------------------------------------+
 |  FastAPI Microservice (Azure App Service / Docker)                    |
 |  - /api/v1/agent/run   - /api/v1/rag/{ingest,query}                   |
-|  - /api/v1/mcp/tools   - /api/v1/tickets   - /api/v1/metrics          |
+|  - /api/v1/mcp/tools   - /api/v1/tickets[/{id}]   - /api/v1/metrics   |
 |  - /health, /ready     - Structured JSON Logs + Latency Telemetry     |
 +---------------------------------------+-------------------------------+
                                         |

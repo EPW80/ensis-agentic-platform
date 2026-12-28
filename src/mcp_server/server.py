@@ -180,9 +180,9 @@ def build_mcp_server(
         )
 
     @server.tool()
-    def list_tickets(status: str = "") -> dict[str, Any]:
+    def list_tickets(status: str = "", limit: int = 50) -> dict[str, Any]:
         """List operational tickets, optionally filtered by status (e.g. 'open')."""
-        tickets = ticket_store.list_tickets(status=status or None)
+        tickets = ticket_store.list_tickets(status=status or None, limit=limit)
         return {"count": len(tickets), "tickets": tickets}
 
     @server.resource("ensis://telemetry/services")
