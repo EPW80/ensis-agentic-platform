@@ -79,12 +79,15 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the multi-agent state flo
 
 ### 5. Deploy to Azure PaaS
 ```bash
+ENSIS_API_KEY="$(openssl rand -hex 24)"
 az group create --name rg-ensis-agentic --location westus2
 az deployment group create \
   --resource-group rg-ensis-agentic \
   --template-file azure/infra/main.bicep \
-  --parameters prefix=ensisagent environment=prod
+  --parameters prefix=ensisagent environment=prod apiKey="$ENSIS_API_KEY"
 ```
+
+`apiKey` is required and must be at least 16 characters. Keep a copy of `ENSIS_API_KEY` for clients. It and the Azure OpenAI key are stored in Key Vault and passed to the apps as Key Vault references.
 
 ### 6. Run the .NET 8 Client SDK (requires .NET 8 SDK)
 ```bash

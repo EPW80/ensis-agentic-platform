@@ -14,6 +14,11 @@ param prefix string = 'ensisagent'
 @allowed(['dev', 'staging', 'prod'])
 param environment string = 'prod'
 
+@description('API key required by the Ensis API (sent as X-API-Key)')
+@secure()
+@minLength(16)
+param apiKey string
+
 var suffix = uniqueString(resourceGroup().id)
 var appServicePlanName = '${prefix}-plan-${environment}'
 var webAppName = '${prefix}-api-${environment}-${suffix}'
@@ -108,6 +113,26 @@ resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   }
 }
 
+resource apiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'ensis-api-key'
+  properties: {
+    value: apiKey
+  }
+}
+
+resource openAiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'azure-openai-api-key'
+  properties: {
+    value: openAi.listKeys().key1
+  }
+}
+
+var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
+var apiKeyRef = '@Microsoft.KeyVault(VaultName=${keyVault.name};SecretName=${apiKeySecret.name})'
+var openAiKeyRef = '@Microsoft.KeyVault(VaultName=${keyVault.name};SecretName=${openAiKeySecret.name})'
+
 resource appServicePlan 'Microsoft.Web/serverfarms@2023-12-01' = {
   name: appServicePlanName
   location: location
@@ -133,14 +158,32 @@ resource webApp 'Microsoft.Web/sites@2023-12-01' = {
       linuxFxVersion: 'PYTHON|3.12'
       appCommandLine: 'uvicorn src.api.app:app --host 0.0.0.0 --port 8000'
       healthCheckPath: '/health'
-      appSettings: [
-        { name: 'APP_ENV', value: environment }
-        { name: 'AZURE_OPENAI_ENDPOINT', value: openAi.properties.endpoint }
-        { name: 'AZURE_OPENAI_DEPLOYMENT', value: 'gpt-4o-mini' }
-        { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
-      ]
     }
   }
+}
+
+resource webAppKeyVaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(keyVault.id, webApp.id, keyVaultSecretsUserRoleId)
+  scope: keyVault
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: webApp.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource webAppSettings 'Microsoft.Web/sites/config@2023-12-01' = {
+  parent: webApp
+  name: 'appsettings'
+  properties: {
+    APP_ENV: environment
+    API_KEY: apiKeyRef
+    AZURE_OPENAI_ENDPOINT: openAi.properties.endpoint
+    AZURE_OPENAI_API_KEY: openAiKeyRef
+    AZURE_OPENAI_DEPLOYMENT: 'gpt-4o-mini'
+    APPLICATIONINSIGHTS_CONNECTION_STRING: appInsights.properties.ConnectionString
+  }
+  dependsOn: [webAppKeyVaultAccess]
 }
 
 resource functionApp 'Microsoft.Web/sites@2023-12-01' = {
@@ -153,14 +196,32 @@ resource functionApp 'Microsoft.Web/sites@2023-12-01' = {
     httpsOnly: true
     siteConfig: {
       linuxFxVersion: 'PYTHON|3.12'
-      appSettings: [
-        { name: 'FUNCTIONS_EXTENSION_VERSION', value: '~4' }
-        { name: 'FUNCTIONS_WORKER_RUNTIME', value: 'python' }
-        { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
-        { name: 'AGENT_API_BASE_URL', value: 'https://${webApp.properties.defaultHostName}' }
-      ]
     }
   }
+}
+
+resource functionAppKeyVaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(keyVault.id, functionApp.id, keyVaultSecretsUserRoleId)
+  scope: keyVault
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: functionApp.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource functionAppSettings 'Microsoft.Web/sites/config@2023-12-01' = {
+  parent: functionApp
+  name: 'appsettings'
+  properties: {
+    AzureWebJobsStorage: 'DefaultEndpointsProtocol=https;AccountName=${storage.name};EndpointSuffix=${az.environment().suffixes.storage};AccountKey=${storage.listKeys().keys[0].value}'
+    FUNCTIONS_EXTENSION_VERSION: '~4'
+    FUNCTIONS_WORKER_RUNTIME: 'python'
+    APPLICATIONINSIGHTS_CONNECTION_STRING: appInsights.properties.ConnectionString
+    AGENT_API_BASE_URL: 'https://${webApp.properties.defaultHostName}'
+    API_KEY: apiKeyRef
+  }
+  dependsOn: [functionAppKeyVaultAccess]
 }
 
 output apiUrl string = 'https://${webApp.properties.defaultHostName}'
