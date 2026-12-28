@@ -8,7 +8,7 @@ import uuid
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from src.agents.mcp_bridge import MCPToolBridge
@@ -16,7 +16,7 @@ from src.agents.orchestrator import MultiAgentOrchestrator
 from src.config import Settings, get_settings
 from src.llm.provider import LLMProvider
 from src.mcp_server.server import build_mcp_server
-from src.observability.telemetry import get_logger, metrics
+from src.observability.telemetry import configure_logging, get_logger, metrics
 from src.rag.engine import HybridRAGEngine
 from src.storage.tickets import TicketStore
 
@@ -45,6 +45,7 @@ class RAGQueryRequest(BaseModel):
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
+    configure_logging(cfg.log_level)
 
     rag_engine = HybridRAGEngine()
     loaded_chunks = rag_engine.ingest_directory(cfg.data_dir / "kb")
@@ -75,13 +76,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cfg.api_key and x_api_key != cfg.api_key:
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
 
+    @app.exception_handler(Exception)
+    async def unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+        req_id = getattr(request.state, "request_id", None) or uuid.uuid4().hex[:12]
+        logger.error(
+            "Unhandled API error",
+            exc_info=exc,
+            extra={"structured": {"request_id": req_id, "path": request.url.path}},
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "request_id": req_id},
+            headers={"X-Request-ID": req_id},
+        )
+
     @app.middleware("http")
     async def observability_middleware(request: Request, call_next: Any) -> Response:
         req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+        request.state.request_id = req_id
         started = time.perf_counter()
-        response: Response = await call_next(request)
+        try:
+            response: Response = await call_next(request)
+        except Exception as exc:
+            response = await unhandled_exception(request, exc)
         elapsed_ms = (time.perf_counter() - started) * 1000
-        metrics.record_request(request.url.path, elapsed_ms)
+        route = request.scope.get("route")
+        metrics.record_request(getattr(route, "path", None) or "unmatched", elapsed_ms)
         response.headers["X-Request-ID"] = req_id
         response.headers["X-Latency-Ms"] = f"{elapsed_ms:.2f}"
         return response
@@ -103,12 +123,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/ready", tags=["Operations"])
-    async def ready() -> dict[str, Any]:
-        return {
-            "ready": True,
-            "rag_chunks_indexed": len(rag_engine.chunks),
-            "azure_openai_configured": cfg.azure_openai_configured,
-        }
+    async def ready() -> JSONResponse:
+        chunks = len(rag_engine.chunks)
+        db_ok = ticket_store.ping()
+        is_ready = chunks > 0 and db_ok
+        return JSONResponse(
+            status_code=200 if is_ready else 503,
+            content={
+                "ready": is_ready,
+                "rag_chunks_indexed": chunks,
+                "database_ok": db_ok,
+                "azure_openai_configured": cfg.azure_openai_configured,
+            },
+        )
 
     @app.get("/api/v1/metrics", tags=["Observability"], dependencies=[Depends(verify_api_key)])
     async def get_metrics() -> dict[str, Any]:

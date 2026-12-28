@@ -39,6 +39,16 @@ class TicketStore:
                 """
             )
 
+    def ping(self) -> bool:
+        if not self.db_path.exists():
+            return False
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute("SELECT 1 FROM tickets LIMIT 1").fetchall()
+            return True
+        except sqlite3.Error:
+            return False
+
     def create_ticket(
         self,
         title: str,
