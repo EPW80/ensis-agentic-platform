@@ -17,7 +17,8 @@ from src.config import Settings, get_settings
 from src.llm.provider import LLMProvider
 from src.mcp_server.server import build_mcp_server, new_service_state, reset_service_state
 from src.observability.telemetry import configure_logging, get_logger, metrics
-from src.rag.engine import HybridRAGEngine
+from src.security.guardrails import evaluate_input
+from src.storage.documents import DocumentStore, load_knowledge_base
 from src.storage.tickets import DEFAULT_TICKET_LIMIT, MAX_TICKET_LIMIT, TicketStore
 
 logger = get_logger("ensis.api")
@@ -34,7 +35,7 @@ class AgentRunRequest(BaseModel):
 class IngestDocumentRequest(BaseModel):
     doc_id: str = Field(..., min_length=1, max_length=120, pattern=r"^[A-Za-z0-9._-]+$")
     title: str = Field(..., min_length=1, max_length=250)
-    content: str = Field(..., min_length=10)
+    content: str = Field(..., min_length=10, max_length=50_000)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -54,8 +55,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
 
-    rag_engine = HybridRAGEngine()
-    loaded_chunks = rag_engine.ingest_directory(cfg.data_dir / "kb")
+    document_store = DocumentStore(cfg.db_path)
+    rag_engine = load_knowledge_base(cfg.data_dir / "kb", document_store)
+    loaded_chunks = len(rag_engine.chunks)
     ticket_store = TicketStore(cfg.db_path)
     service_state = new_service_state()
     mcp_server = build_mcp_server(
@@ -78,6 +80,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     app.state.rag_engine = rag_engine
     app.state.ticket_store = ticket_store
+    app.state.document_store = document_store
     app.state.mcp_bridge = mcp_bridge
     app.state.orchestrator = orchestrator
     app.state.loaded_chunks = loaded_chunks
@@ -159,10 +162,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/rag/ingest", tags=["RAG"], dependencies=[Depends(verify_api_key)])
     async def ingest_document(payload: IngestDocumentRequest) -> dict[str, Any]:
+        if not payload.content.strip() or not payload.title.strip():
+            raise HTTPException(status_code=422, detail="Title and content must not be blank")
+        title_guard = evaluate_input(payload.title)
+        content_guard = evaluate_input(payload.content)
+        blocked = sorted(set(title_guard.blocked_reasons + content_guard.blocked_reasons))
+        if blocked:
+            metrics.record_guardrail_block()
+            raise HTTPException(
+                status_code=422, detail=f"Document blocked by guardrails: {', '.join(blocked)}"
+            )
+        redacted = sorted(set(title_guard.redacted_pii_types + content_guard.redacted_pii_types))
+        if redacted:
+            metrics.record_pii_redaction(len(redacted))
+
+        title, content = title_guard.sanitized_text, content_guard.sanitized_text
+        document_store.save(payload.doc_id, title, content, payload.metadata)
         chunks = rag_engine.ingest_document(
             doc_id=payload.doc_id,
-            title=payload.title,
-            content=payload.content,
+            title=title,
+            content=content,
             metadata=payload.metadata,
         )
         return {
@@ -170,6 +189,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "doc_id": payload.doc_id,
             "chunks_created": chunks,
             "total_chunks": len(rag_engine.chunks),
+            "redacted_pii_types": redacted,
         }
 
     @app.post("/api/v1/rag/query", tags=["RAG"], dependencies=[Depends(verify_api_key)])

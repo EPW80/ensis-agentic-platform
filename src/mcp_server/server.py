@@ -22,6 +22,7 @@ from mcp.server.mcpserver import MCPServer
 from src.config import get_settings
 from src.rag.engine import HybridRAGEngine
 from src.security.guardrails import ALLOWED_REMEDIATION_ACTIONS, validate_remediation_action
+from src.storage.documents import DocumentStore, load_knowledge_base
 from src.storage.tickets import TicketStore
 
 # Simulated live Azure PaaS service telemetry state (mutated by remediation playbooks)
@@ -205,8 +206,7 @@ def build_mcp_server(
 def main() -> None:
     """Run the MCP server over stdio for external MCP hosts (Claude Desktop, Cursor, VS Code)."""
     settings = get_settings()
-    rag = HybridRAGEngine()
-    rag.ingest_directory(settings.data_dir / "kb")
+    rag = load_knowledge_base(settings.data_dir / "kb", DocumentStore(settings.db_path))
     tickets = TicketStore(settings.db_path)
     mcp_server = build_mcp_server(rag_engine=rag, ticket_store=tickets)
     mcp_server.run(transport="stdio")
