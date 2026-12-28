@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -15,10 +15,11 @@ from src.agents.mcp_bridge import MCPToolBridge
 from src.agents.orchestrator import MultiAgentOrchestrator
 from src.config import Settings, get_settings
 from src.llm.provider import LLMProvider
-from src.mcp_server.server import build_mcp_server
+from src.mcp_server.server import build_mcp_server, new_service_state, reset_service_state
 from src.observability.telemetry import configure_logging, get_logger, metrics
-from src.rag.engine import HybridRAGEngine
-from src.storage.tickets import TicketStore
+from src.security.guardrails import evaluate_input
+from src.storage.documents import DocumentStore, load_knowledge_base
+from src.storage.tickets import DEFAULT_TICKET_LIMIT, MAX_TICKET_LIMIT, TicketStore
 
 logger = get_logger("ensis.api")
 
@@ -34,7 +35,7 @@ class AgentRunRequest(BaseModel):
 class IngestDocumentRequest(BaseModel):
     doc_id: str = Field(..., min_length=1, max_length=120, pattern=r"^[A-Za-z0-9._-]+$")
     title: str = Field(..., min_length=1, max_length=250)
-    content: str = Field(..., min_length=10)
+    content: str = Field(..., min_length=10, max_length=50_000)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -43,14 +44,25 @@ class RAGQueryRequest(BaseModel):
     top_k: int = Field(default=3, ge=1, le=10)
 
 
+TicketStatus = Literal["open", "in_progress", "resolved", "closed"]
+
+
+class TicketUpdateRequest(BaseModel):
+    status: TicketStatus
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
 
-    rag_engine = HybridRAGEngine()
-    loaded_chunks = rag_engine.ingest_directory(cfg.data_dir / "kb")
+    document_store = DocumentStore(cfg.db_path)
+    rag_engine = load_knowledge_base(cfg.data_dir / "kb", document_store)
+    loaded_chunks = len(rag_engine.chunks)
     ticket_store = TicketStore(cfg.db_path)
-    mcp_server = build_mcp_server(rag_engine=rag_engine, ticket_store=ticket_store)
+    service_state = new_service_state()
+    mcp_server = build_mcp_server(
+        rag_engine=rag_engine, ticket_store=ticket_store, service_state=service_state
+    )
     mcp_bridge = MCPToolBridge(mcp_server)
     llm_provider = LLMProvider(cfg)
     orchestrator = MultiAgentOrchestrator(mcp_bridge=mcp_bridge, llm=llm_provider)
@@ -68,6 +80,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     app.state.rag_engine = rag_engine
     app.state.ticket_store = ticket_store
+    app.state.document_store = document_store
     app.state.mcp_bridge = mcp_bridge
     app.state.orchestrator = orchestrator
     app.state.loaded_chunks = loaded_chunks
@@ -120,6 +133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "service": cfg.app_name,
             "version": cfg.app_version,
             "llm_provider": llm_provider.provider_name,
+            "dev_tools": cfg.app_env == "development",
         }
 
     @app.get("/ready", tags=["Operations"])
@@ -148,10 +162,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/rag/ingest", tags=["RAG"], dependencies=[Depends(verify_api_key)])
     async def ingest_document(payload: IngestDocumentRequest) -> dict[str, Any]:
+        if not payload.content.strip() or not payload.title.strip():
+            raise HTTPException(status_code=422, detail="Title and content must not be blank")
+        title_guard = evaluate_input(payload.title)
+        content_guard = evaluate_input(payload.content)
+        blocked = sorted(set(title_guard.blocked_reasons + content_guard.blocked_reasons))
+        if blocked:
+            metrics.record_guardrail_block()
+            raise HTTPException(
+                status_code=422, detail=f"Document blocked by guardrails: {', '.join(blocked)}"
+            )
+        redacted = sorted(set(title_guard.redacted_pii_types + content_guard.redacted_pii_types))
+        if redacted:
+            metrics.record_pii_redaction(len(redacted))
+
+        title, content = title_guard.sanitized_text, content_guard.sanitized_text
+        document_store.save(payload.doc_id, title, content, payload.metadata)
         chunks = rag_engine.ingest_document(
             doc_id=payload.doc_id,
-            title=payload.title,
-            content=payload.content,
+            title=title,
+            content=content,
             metadata=payload.metadata,
         )
         return {
@@ -159,6 +189,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "doc_id": payload.doc_id,
             "chunks_created": chunks,
             "total_chunks": len(rag_engine.chunks),
+            "redacted_pii_types": redacted,
         }
 
     @app.post("/api/v1/rag/query", tags=["RAG"], dependencies=[Depends(verify_api_key)])
@@ -179,9 +210,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return result.to_dict()
 
     @app.get("/api/v1/tickets", tags=["Operations"], dependencies=[Depends(verify_api_key)])
-    async def list_tickets(status: str | None = None) -> dict[str, Any]:
-        tickets = ticket_store.list_tickets(status=status)
+    async def list_tickets(
+        status: TicketStatus | None = None,
+        limit: int = Query(default=DEFAULT_TICKET_LIMIT, ge=1, le=MAX_TICKET_LIMIT),
+    ) -> dict[str, Any]:
+        tickets = ticket_store.list_tickets(status=status, limit=limit)
         return {"count": len(tickets), "tickets": tickets}
+
+    @app.patch("/api/v1/tickets/{ticket_id}", tags=["Operations"], dependencies=[Depends(verify_api_key)])
+    async def update_ticket(ticket_id: str, payload: TicketUpdateRequest) -> dict[str, Any]:
+        ticket = ticket_store.update_status(ticket_id, payload.status)
+        if ticket is None:
+            raise HTTPException(status_code=404, detail=f"Ticket '{ticket_id}' not found")
+        return ticket
+
+    if cfg.app_env == "development":
+
+        @app.post("/api/v1/dev/reset-services", tags=["Development"], dependencies=[Depends(verify_api_key)])
+        async def reset_services() -> dict[str, Any]:
+            reset_service_state(service_state)
+            return {"status": "reset", "services": {k: v["status"] for k, v in service_state.items()}}
 
     return app
 

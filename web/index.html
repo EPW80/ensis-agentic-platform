@@ -198,6 +198,7 @@
           <button type="button" data-preset="sre">2. SRE Auto-Remediation</button>
           <button type="button" data-preset="openai">3. Azure OpenAI 429</button>
           <button type="button" data-preset="guardrail">4. Prompt Injection Block</button>
+          <button type="button" id="resetButton" hidden>Reset Services</button>
         </div>
         <textarea id="queryInput" placeholder="Ask a policy/architecture question or report an Azure PaaS incident…"></textarea>
         <div class="controls">
@@ -213,6 +214,30 @@
         <ul class="step-list" id="actionsList"></ul>
         <pre id="answerBox">Select a preset or enter a query and click Execute Workflow.</pre>
       </section>
+
+      <section class="card">
+        <h2>Knowledge Base</h2>
+        <form class="row" id="searchForm">
+          <input type="text" id="searchInput" placeholder="Search the knowledge base…" aria-label="Search the knowledge base" />
+          <button type="submit">Search</button>
+        </form>
+        <div class="error-text" id="searchError" role="alert" hidden></div>
+        <ul class="step-list scroll" id="searchResults"></ul>
+
+        <form id="ingestForm">
+          <span class="muted field-label">Add or replace a document</span>
+          <div class="row">
+            <input type="text" id="docIdInput" placeholder="doc-id" aria-label="Document ID" />
+            <input type="text" id="docTitleInput" placeholder="Title" aria-label="Document title" />
+          </div>
+          <textarea id="docContentInput" placeholder="Document content (Markdown supported)…" aria-label="Document content"></textarea>
+          <div class="controls">
+            <span class="muted" id="ingestStatus" aria-live="polite"></span>
+            <button type="submit" id="ingestButton">Add Document</button>
+          </div>
+          <div class="error-text" id="ingestError" role="alert" hidden></div>
+        </form>
+      </section>
     </div>
 
     <div class="stack">
@@ -222,9 +247,19 @@
       </section>
 
       <section class="card">
-        <h2>Open Tickets &amp; Telemetry <button type="button" id="refreshButton">Refresh</button></h2>
-        <div class="muted" style="margin-bottom:6px;">SQLite Operational Tickets</div>
-        <pre id="ticketsBox" class="scroll">Loading…</pre>
+        <h2>Tickets <button type="button" id="refreshButton">Refresh</button></h2>
+        <div class="row">
+          <label class="muted" for="ticketFilter">Status</label>
+          <select id="ticketFilter">
+            <option value="open">Open</option>
+            <option value="in_progress">In progress</option>
+            <option value="resolved">Resolved</option>
+            <option value="closed">Closed</option>
+            <option value="">All</option>
+          </select>
+        </div>
+        <div class="error-text" id="ticketError" role="alert" hidden></div>
+        <ul class="step-list scroll" id="ticketsList"><li class="muted">Loading…</li></ul>
         <div class="muted" style="margin:12px 0 6px;">Observability Metrics</div>
         <pre id="metricsBox" class="scroll">Loading…</pre>
       </section>
@@ -377,33 +412,105 @@
       await refreshSidebars();
     }
 
+    function renderTickets(tickets) {
+      const list = $("ticketsList");
+      list.replaceChildren();
+      if (!tickets.length) {
+        list.append(el("li", "No tickets match this filter.", "muted"));
+        return;
+      }
+      for (const t of tickets) {
+        let action = el("span", t.status, "muted");
+        if (t.status === "open" || t.status === "in_progress") {
+          action = el("button", "Resolve");
+          action.type = "button";
+          action.addEventListener("click", async () => {
+            action.disabled = true;
+            showError("ticketError", "");
+            try {
+              await api(`/api/v1/tickets/${encodeURIComponent(t.ticket_id)}`, {
+                method: "PATCH", body: { status: "resolved" }
+              });
+              await refreshSidebars();
+            } catch (err) {
+              action.disabled = false;
+              showError("ticketError", err.message);
+            }
+          });
+        }
+        list.append(listItem(`${t.ticket_id} [${t.severity}]`, t.title, action));
+      }
+    }
+
     async function refreshSidebars() {
       try {
         const health = await api("/health");
         $("healthBadge").textContent = `${health.status.toUpperCase()} · ${health.llm_provider}`;
+        $("resetButton").hidden = !health.dev_tools;
       } catch (err) {
         $("healthBadge").textContent = "API Error";
         showError("authError", err.message);
         return;
       }
 
+      const filter = $("ticketFilter").value;
       try {
         const [tools, tickets, metrics] = await Promise.all([
           api("/api/v1/mcp/tools"),
-          api("/api/v1/tickets"),
+          api(`/api/v1/tickets${filter ? `?status=${encodeURIComponent(filter)}` : ""}`),
           api("/api/v1/metrics")
         ]);
         showError("authError", "");
         $("toolCount").textContent = `${tools.count} registered`;
         $("toolsList").replaceChildren(...tools.tools.map((t) => listItem(t.name, t.description)));
-        $("ticketsBox").textContent = JSON.stringify(tickets.tickets, null, 2);
+        renderTickets(tickets.tickets);
         $("metricsBox").textContent = JSON.stringify(metrics, null, 2);
       } catch (err) {
         showError("authError", err.status === 401 ? `${err.message}. Enter a valid API key and click Connect.` : err.message);
         $("toolCount").textContent = "";
         $("toolsList").replaceChildren();
-        $("ticketsBox").textContent = "Tickets unavailable.";
+        $("ticketsList").replaceChildren(el("li", "Tickets unavailable.", "muted"));
         $("metricsBox").textContent = "Metrics unavailable.";
+      }
+    }
+
+    async function searchKb(event) {
+      event.preventDefault();
+      showError("searchError", "");
+      const results = $("searchResults");
+      results.replaceChildren();
+      try {
+        const data = await api("/api/v1/rag/query", {
+          method: "POST", body: { query: $("searchInput").value.trim(), top_k: 3 }
+        });
+        if (!data.hits.length) results.append(el("li", "No matching documents.", "muted"));
+        for (const hit of data.hits) results.append(listItem(`${hit.citation} ${hit.title}`, hit.content));
+      } catch (err) {
+        showError("searchError", err.message);
+      }
+    }
+
+    async function ingestDoc(event) {
+      event.preventDefault();
+      showError("ingestError", "");
+      $("ingestStatus").textContent = "";
+      const button = $("ingestButton");
+      button.disabled = true;
+      try {
+        const data = await api("/api/v1/rag/ingest", {
+          method: "POST",
+          body: {
+            doc_id: $("docIdInput").value.trim(),
+            title: $("docTitleInput").value.trim(),
+            content: $("docContentInput").value
+          }
+        });
+        $("ingestForm").reset();
+        $("ingestStatus").textContent = `Indexed ${data.doc_id} (${data.chunks_created} chunks).`;
+      } catch (err) {
+        showError("ingestError", err.message);
+      } finally {
+        button.disabled = false;
       }
     }
 
@@ -419,6 +526,19 @@
       b.addEventListener("click", () => setPreset(b.dataset.preset)));
     $("runButton").addEventListener("click", runAgent);
     $("refreshButton").addEventListener("click", refreshSidebars);
+    $("ticketFilter").addEventListener("change", refreshSidebars);
+    $("searchForm").addEventListener("submit", searchKb);
+    $("ingestForm").addEventListener("submit", ingestDoc);
+    $("resetButton").addEventListener("click", async () => {
+      try {
+        const data = await api("/api/v1/dev/reset-services", { method: "POST" });
+        clearResult();
+        $("answerBox").textContent = "Services reset:\n" +
+          Object.entries(data.services).map(([name, status]) => `- ${name}: ${status}`).join("\n");
+      } catch (err) {
+        showResultError(err.message);
+      }
+    });
 
     setPreset("rag");
     refreshSidebars();
