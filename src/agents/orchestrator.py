@@ -368,6 +368,8 @@ class MultiAgentOrchestrator:
             ),
             user_prompt=synthesis_prompt,
         )
+        if llm_resp.fallback_reason:
+            warnings.append(llm_resp.fallback_reason)
         answer = llm_resp.content
         missing_failures = [f"Tool Failed: {f}" for f in failures if f not in answer]
         if missing_failures:

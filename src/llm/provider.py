@@ -19,6 +19,17 @@ class LLMResponse:
     model: str
     prompt_tokens: int
     completion_tokens: int
+    fallback_reason: str | None = None
+
+
+def _is_retryable(exc: Exception) -> bool:
+    import openai
+
+    if isinstance(exc, (openai.APIConnectionError, TimeoutError, ConnectionError)):
+        return True
+    if isinstance(exc, openai.APIStatusError):
+        return exc.status_code == 429 or exc.status_code >= 500
+    return False
 
 
 class LLMProvider:
@@ -34,6 +45,8 @@ class LLMProvider:
                 azure_endpoint=settings.azure_openai_endpoint,
                 api_key=settings.azure_openai_api_key,
                 api_version=settings.azure_openai_api_version,
+                timeout=15,
+                max_retries=0,
             )
 
     @property
@@ -48,12 +61,21 @@ class LLMProvider:
         max_tokens: int = 600,
     ) -> LLMResponse:
         if self._azure_client is not None:
-            return await self._call_azure_with_retry(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
+            try:
+                return await self._call_azure_with_retry(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            except RuntimeError as exc:
+                logger.error(
+                    "Azure OpenAI unavailable, using local fallback",
+                    extra={"structured": {"error": str(exc)}},
+                )
+                fallback = self._local_synthesis(system_prompt=system_prompt, user_prompt=user_prompt)
+                fallback.fallback_reason = "Azure OpenAI was unavailable; used the local fallback."
+                return fallback
         return self._local_synthesis(system_prompt=system_prompt, user_prompt=user_prompt)
 
     async def _call_azure_with_retry(
@@ -87,6 +109,8 @@ class LLMProvider:
                 )
             except Exception as exc:
                 last_err = exc
+                if not _is_retryable(exc):
+                    raise RuntimeError(f"Azure OpenAI failed: {exc}") from exc
                 logger.warning(
                     "Azure OpenAI call failed, retrying",
                     extra={"structured": {"attempt": attempt, "error": str(exc)}},
@@ -94,7 +118,7 @@ class LLMProvider:
                 if attempt < retries:
                     await asyncio.sleep(delay)
                     delay *= 2
-        raise RuntimeError(f"Azure OpenAI failed after {retries} attempts: {last_err}")
+        raise RuntimeError(f"Azure OpenAI failed after {retries} attempts: {last_err}") from last_err
 
     def _local_synthesis(self, system_prompt: str, user_prompt: str) -> LLMResponse:
         """Grounded deterministic synthesis used when Azure OpenAI credentials are unset."""

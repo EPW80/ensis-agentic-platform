@@ -47,7 +47,7 @@ Cloud-native **Multi-Agent Orchestration & Enterprise SRE Platform** built with 
 | **Model Context Protocol (MCP)** | `src/mcp_server/server.py` (official `mcp` v2 `MCPServer`, 5 tools + 1 resource, stdio-capable) & `src/agents/mcp_bridge.py` |
 | **Multi-Agent Orchestration** | `src/agents/orchestrator.py` (Triage, Research, Operations/SRE, and Reviewer agents with full execution trace) |
 | **RAG & Grounded Citations** | `src/rag/engine.py` (markdown chunking, hybrid BM25 + dense vector cosine similarity with RRF, `[doc#chunk]` citations) |
-| **Azure OpenAI + Local Dev** | `src/llm/provider.py` (`AsyncAzureOpenAI` with exponential backoff retries; automatic deterministic local fallback when credentials are unset) |
+| **Azure OpenAI + Local Dev** | `src/llm/provider.py` (`AsyncAzureOpenAI` with exponential backoff on timeouts, 429s, and 5xx errors; automatic deterministic local fallback when credentials are unset or calls fail) |
 | **Scalable REST Microservice** | `src/api/app.py` (FastAPI, Pydantic v2, API key auth, health/readiness probes, request ID & latency headers) |
 | **Azure PaaS Deployment** | `azure/infra/main.bicep` (Azure OpenAI, App Service P1v3, Functions, Key Vault, App Insights) & `azure/functions/function_app.py` |
 | **.NET (C#) Integration** | `dotnet-client/EnsisAgentClient/` (.NET 8 typed `HttpClient` SDK and console runner) |
