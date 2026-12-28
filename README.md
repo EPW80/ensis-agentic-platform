@@ -94,4 +94,4 @@ cd dotnet-client/EnsisAgentClient
 AGENT_API_BASE_URL=http://localhost:8000 dotnet run
 ```
 
-With no arguments, the runner executes a sample incident with remediation enabled. Pass a query as arguments to run it with remediation off.
+Set `API_KEY` if the server requires one. With no arguments, the runner executes a sample incident with remediation enabled. Pass a query as arguments to run it with remediation off.
