@@ -6,7 +6,7 @@ namespace EnsisAgentClient;
 
 public sealed record AgentRunRequest(
     [property: JsonPropertyName("query")] string Query,
-    [property: JsonPropertyName("auto_remediate")] bool AutoRemediate = true
+    [property: JsonPropertyName("auto_remediate")] bool AutoRemediate = false
 );
 
 public sealed record AgentStepDto(
@@ -23,8 +23,16 @@ public sealed record AgentRunResponse(
     [property: JsonPropertyName("citations")] IReadOnlyList<string> Citations,
     [property: JsonPropertyName("provider")] string Provider,
     [property: JsonPropertyName("total_latency_ms")] double TotalLatencyMs,
-    [property: JsonPropertyName("trace")] IReadOnlyList<AgentStepDto> Trace
+    [property: JsonPropertyName("trace")] IReadOnlyList<AgentStepDto> Trace,
+    [property: JsonPropertyName("actions_taken")] IReadOnlyList<JsonElement>? ActionsTaken = null,
+    [property: JsonPropertyName("guardrail_warnings")] IReadOnlyList<string>? GuardrailWarnings = null
 );
+
+public sealed class AgentPlatformException(int statusCode, string body)
+    : HttpRequestException($"Ensis API returned {statusCode}: {body}", null, (System.Net.HttpStatusCode)statusCode)
+{
+    public string ResponseBody { get; } = body;
+}
 
 public sealed record McpToolDto(
     [property: JsonPropertyName("name")] string Name,
@@ -55,19 +63,28 @@ public sealed class AgentPlatformClient
 
     public async Task<McpToolsResponse> ListMcpToolsAsync(CancellationToken ct = default)
     {
-        var resp = await _http.GetFromJsonAsync<McpToolsResponse>("/api/v1/mcp/tools", JsonOptions, ct);
-        return resp ?? throw new InvalidOperationException("Empty response from /api/v1/mcp/tools");
+        using var response = await _http.GetAsync("/api/v1/mcp/tools", ct);
+        return await ReadAsync<McpToolsResponse>(response, "/api/v1/mcp/tools", ct);
     }
 
     public async Task<AgentRunResponse> RunAgentAsync(
         string query,
-        bool autoRemediate = true,
+        bool autoRemediate = false,
         CancellationToken ct = default)
     {
         var payload = new AgentRunRequest(query, autoRemediate);
         using var response = await _http.PostAsJsonAsync("/api/v1/agent/run", payload, JsonOptions, ct);
-        response.EnsureSuccessStatusCode();
-        var result = await response.Content.ReadFromJsonAsync<AgentRunResponse>(JsonOptions, ct);
-        return result ?? throw new InvalidOperationException("Empty response from /api/v1/agent/run");
+        return await ReadAsync<AgentRunResponse>(response, "/api/v1/agent/run", ct);
+    }
+
+    private static async Task<T> ReadAsync<T>(HttpResponseMessage response, string path, CancellationToken ct)
+    {
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync(ct);
+            throw new AgentPlatformException((int)response.StatusCode, body);
+        }
+        var result = await response.Content.ReadFromJsonAsync<T>(JsonOptions, ct);
+        return result ?? throw new InvalidOperationException($"Empty response from {path}");
     }
 }

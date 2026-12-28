@@ -97,7 +97,8 @@ class TestMCPAndOrchestrator(unittest.IsolatedAsyncioTestCase):
 
     async def test_sre_auto_remediation_and_ticketing(self) -> None:
         result = await self.orchestrator.run(
-            "app-service-api is experiencing high latency and 503 errors; remediate per runbook"
+            "app-service-api is experiencing high latency and 503 errors; remediate per runbook",
+            auto_remediate=True,
         )
         self.assertEqual(result.status, "completed")
         self.assertIn(result.intent, {"sre_operations", "hybrid_ops_and_knowledge"})
