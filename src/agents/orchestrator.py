@@ -111,13 +111,11 @@ class MultiAgentOrchestrator:
 
     @staticmethod
     def _find_service(q: str) -> str | None:
-        named = [(m.start(), name) for name, pat in SERVICE_ALIASES.items() if (m := pat.search(q))]
+        named = [name for name, pat in SERVICE_ALIASES.items() if pat.search(q)]
         if named:
-            return min(named)[1]
-        for name, pat in SERVICE_SYMPTOMS.items():
-            if pat.search(q):
-                return name
-        return None
+            return named[0] if len(named) == 1 else None
+        symptoms = [name for name, pat in SERVICE_SYMPTOMS.items() if pat.search(q)]
+        return symptoms[0] if len(symptoms) == 1 else None
 
     def _classify_intent(self, query: str) -> tuple[str, str | None]:
         q = query.lower()
@@ -326,11 +324,13 @@ class MultiAgentOrchestrator:
             for h in hits
         ]
         ops_summary = []
+        service_clarification = ""
         if intent in {"sre_operations", "hybrid_ops_and_knowledge"} and not target_service:
-            ops_summary.append(
-                "No service was identified, so no remediation ran. Which service do you mean: "
+            service_clarification = (
+                "No unambiguous service was identified, so no remediation ran. Which service do you mean: "
                 + ", ".join(SERVICE_ALIASES) + "?"
             )
+            ops_summary.append(service_clarification)
         if health_snapshot:
             ops_summary.append(
                 f"Service Telemetry ({health_snapshot.get('service')}): "
@@ -373,12 +373,11 @@ class MultiAgentOrchestrator:
             warnings.append(llm_resp.fallback_reason)
         answer = llm_resp.content
         known = set(citations)
-        for h in hits:
-            known.update(CITATION_PATTERN.findall(h["content"]))
-        known.update(CITATION_PATTERN.findall(sanitized_query))
         ungrounded = sorted(set(CITATION_PATTERN.findall(answer)) - known)
         if ungrounded:
             warnings.append(f"Answer cites chunks that were not retrieved: {', '.join(ungrounded)}")
+        if service_clarification and service_clarification not in answer:
+            answer = "\n".join([answer, service_clarification])
         missing_failures = [f"Tool Failed: {f}" for f in failures if f not in answer]
         if missing_failures:
             answer = "\n".join([answer, *missing_failures])

@@ -68,6 +68,27 @@ class TestRAGPersistence(unittest.IsolatedAsyncioTestCase):
 
 
 class TestRAGRelevance(unittest.TestCase):
+    def test_directory_indexes_files_with_colliding_stems(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kb = Path(tmpdir)
+            (kb / "guide.md").write_text("Alpha documentation.", encoding="utf-8")
+            (kb / "guide.txt").write_text("Bravo documentation.", encoding="utf-8")
+            (kb / "guide.txt.md").write_text("Charlie documentation.", encoding="utf-8")
+            rag = HybridRAGEngine()
+
+            self.assertEqual(rag.ingest_directory(kb), 3)
+            self.assertEqual(len(rag.chunks), 3)
+            self.assertEqual(len({chunk.doc_id for chunk in rag.chunks}), 3)
+            for term, filename in (
+                ("Alpha", "guide.md"),
+                ("Bravo", "guide.txt"),
+                ("Charlie", "guide.txt.md"),
+            ):
+                with self.subTest(filename=filename):
+                    self.assertEqual(rag.search(term)[0].metadata["source"], filename)
+            self.assertEqual(rag.search("Alpha")[0].doc_id, "guide")
+            self.assertEqual(rag.search("Charlie")[0].doc_id, "guide.txt")
+
     def test_irrelevant_queries_return_nothing(self) -> None:
         rag = HybridRAGEngine()
         rag.ingest_directory(KB_DIR)

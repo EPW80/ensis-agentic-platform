@@ -70,6 +70,8 @@ make run
 
 Remediation is opt-in: `auto_remediate` defaults to `false` on `/api/v1/agent/run`. The console's incident presets and the Azure Functions webhook turn it on explicitly. If `API_KEY` is set, enter it in the console's API Key field. When `APP_ENV=development`, `POST /api/v1/dev/reset-services` restores the simulated incidents. Documents added through `/api/v1/rag/ingest` are stored in the SQLite database at `DB_PATH`.
 
+When a request names multiple services or has ambiguous symptoms, the agent asks which service to target instead of remediating one. Citation warnings identify references to chunks that were not retrieved. Local knowledge-base files normally use their filename stem as the document ID; when stems collide, later files receive distinct IDs.
+
 ### 3. Run the Standalone MCP Server (stdio)
 ```bash
 make mcp

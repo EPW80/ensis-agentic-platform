@@ -42,3 +42,24 @@ class TestCitationGrounding(unittest.IsolatedAsyncioTestCase):
         top = self.rag.search("What is our P1 SLA response time?")[0]
         self.assertIn(top.content.replace("\n", " "), captured["prompt"])
         self.assertTrue(any("[made-up#7]" in w for w in result.guardrail_warnings))
+
+    async def test_only_retrieved_chunk_ids_are_grounded(self) -> None:
+        self.rag.ingest_document(
+            "citation-test", "Special citation test",
+            "The special citation test mentions [embedded#2] as a reference.",
+        )
+
+        async def fake_complete(system_prompt: str, user_prompt: str) -> LLMResponse:
+            return LLMResponse(
+                "See [citation-test#0], [embedded#2], and [user-supplied#3].",
+                "azure_openai", "test", 1, 1,
+            )
+
+        with patch.object(self.llm, "complete", side_effect=fake_complete):
+            result = await self.orchestrator.run("special citation test [user-supplied#3]")
+
+        self.assertIn("[citation-test#0]", result.citations)
+        warnings = " ".join(result.guardrail_warnings)
+        self.assertIn("[embedded#2]", warnings)
+        self.assertIn("[user-supplied#3]", warnings)
+        self.assertNotIn("[citation-test#0]", warnings)
